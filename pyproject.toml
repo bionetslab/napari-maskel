@@ -11,7 +11,7 @@ classifiers = [
     "Framework :: napari",
 ]
 dependencies = [
-    "maskel>=2.0.2,<3.0.0",
+    "maskel>=3.0.0,<4.0.0",
     "pandas",
     "napari",
     "napari-assistant>=0.6.0",
@@ -52,3 +52,4 @@ napari-maskel = "napari_maskel:napari.yaml"
 
 [tool.pytest.ini_options]
 markers = ["slow: big regression tests (skip with -m 'not slow')"]
+

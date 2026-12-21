@@ -1,963 +1,565 @@
-"""Smoke tests for MaskAnalysisWidget construction, layout, and spacing-field wiring.
+"""The staged widget, run synchronously against a viewer stand-in with a real napari LayerList.
 
-These run headless (QT_QPA_PLATFORM=offscreen) and use a plain mock in place
-of a real napari.Viewer, since MaskAnalysisWidget.__init__ never calls
-anything on the viewer during construction - it's only used later, in
-_recolor_branch_layers/_on_analyze. That sidesteps needing napari's
-make_napari_viewer fixture, which itself needs pytest-qt (not a project
-dependency here).
+Stages normally run in a napari worker thread; ``_use_threads = False`` runs
+the same events in the calling thread, so most tests need no Qt event loop
+(and no pytest-qt); one test drives the threaded path by processing Qt events.
 """
 
-import json
-import os
-from unittest.mock import MagicMock
+import dataclasses
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-import numpy as np
 import pytest
-from maskel.config import (
-    ExtractionConfig,
-    OutputConfig,
-    PipelineConfig,
-    save_pipeline_config,
-)
-from napari.layers import Shapes
-from qtpy.QtWidgets import QPushButton, QScrollArea
+from conftest import two_object_mask
+from maskel.config import PipelineConfig, load_pipeline_config, save_pipeline_config
+from napari.components import LayerList
+from napari.layers import Labels
 
-import napari_maskel._napari as napari_maskel_module
 from napari_maskel._napari import MaskAnalysisWidget
+from napari_maskel._stage_indicator import IDLE
+from napari_maskel._stages import FEATURES, POSTPROCESS, SKELETONIZE
+from napari_maskel.napari_layers import OUTPUT_METADATA_KEY
+
+
+class FakeViewer:
+    """Just what the widget uses of a napari Viewer: a real LayerList and add_layer."""
+
+    def __init__(self):
+        self.layers = LayerList()
+
+    def add_layer(self, layer):
+        self.layers.append(layer)
+        return layer
 
 
 @pytest.fixture
-def widget():
-    w = MaskAnalysisWidget(MagicMock())
-    # Qt's `.visible` reflects real isVisible(), which is False for any
-    # widget whose top-level window was never shown, regardless of
-    # setVisible(True) calls on it - show() here so spacing_warning's
-    # visibility toggling is actually observable in these headless tests.
+def viewer():
+    v = FakeViewer()
+    v.add_layer(Labels(two_object_mask(), name="cells"))
+    return v
+
+
+@pytest.fixture
+def widget(viewer):
+    w = MaskAnalysisWidget(viewer)
+    w._use_threads = False
+    w.mask_widget.reset_choices()
+    w.mask_widget.value = "cells"
     w.show()
     yield w
     w.close()
 
 
-def _mock_layer(shape):
-    layer = MagicMock()
-    layer.data = MagicMock()
-    layer.data.ndim = len(shape)
-    layer.data.shape = shape
-    layer.scale = tuple(1.0 for _ in shape)
-    return layer
+def _names(viewer):
+    return [layer.name for layer in viewer.layers]
 
 
-def _small_cross_mask():
-    """A tiny real 2D binary mask, cheap enough for _on_analyze to process
-    within a test - a cross gives at least one junction (so branch/node
-    extraction has something non-trivial to do)."""
-    img = np.zeros((16, 16), dtype=np.uint8)
-    img[8, 2:14] = 1
-    img[2:14, 8] = 1
-    return img
+def _choices(combo):
+    """The names a dropdown offers."""
+    native = combo.native
+    texts = [native.itemText(i) for i in range(native.count())]
+    return [t for t in texts if t and t != "-----"]
 
 
-def _real_image_layer(data, name="test_image", scale=None):
-    """Like _mock_layer, but with a real ndarray for .data (and a real
-    string .name) - needed wherever the pipeline actually runs on the
-    layer's data, e.g. _on_analyze."""
-    layer = MagicMock()
-    layer.data = data
-    layer.name = name
-    layer.scale = scale or tuple(1.0 for _ in range(data.ndim))
-    return layer
+def _selected(combo):
+    return combo.native.currentText()
 
 
-def _select_image(widget, layer):
-    """Select *layer* on the image ComboBox.
-
-    ``image_widget`` is a magicgui ``ComboBox`` (its choices normally come
-    from the live napari viewer's layer list), so it rejects a value that
-    isn't already one of its ``choices`` - add the mock layer to the
-    choices first, same as a real viewer would when a layer is added.
-    """
-    widget.image_widget.choices = (layer,)
-    widget.image_widget.value = layer
+def _status(widget, stage):
+    return widget.stage_status_labels[stage].value
 
 
-# -- scrollable / collapsible layout --------------------------------------
+# -- layout ---------------------------------------------------------------
 
 
 def test_constructs_and_is_scrollable(widget):
-    # scrollable=True wraps the whole widget in a scroll area so it's never
-    # clipped by napari's dock panel, regardless of content height.
     assert widget._scrollable is True
 
 
-def test_brand_color_applied_to_checkboxes_and_headers(widget):
-    from napari_maskel._napari import _BRAND_COLOR
-
-    style = widget._content_native.styleSheet()
-    assert "QCheckBox::indicator:checked" in style
-    assert "QPushButton:checked" in style
-    assert _BRAND_COLOR in style
-
-
-def test_native_exposes_the_scroll_area_for_napari(widget):
-    # napari's add_dock_widget embeds `widget.native` verbatim, but
-    # magicgui's own `.native` deliberately returns the *unwrapped* content
-    # widget when scrollable=True - without overriding it, napari would
-    # discard the scroll area and vertical scrolling would never take
-    # effect once docked.
-    assert isinstance(widget.native, QScrollArea)
-    from qtpy.QtCore import Qt
-
-    assert (
-        widget.native.horizontalScrollBarPolicy()
-        == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-    )
-    assert (
-        widget.native.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
-    )
-
-
-def test_all_groups_collapsible_and_expanded_by_default(widget):
-    for name in (
-        "_spacing_collapsible",
-        "_extraction_collapsible",
-        "_cleanup_collapsible",
-        "_advanced_collapsible",
-        "_output_collapsible",
-        "_config_collapsible",
-    ):
-        assert getattr(widget, name).isExpanded() is True
-
-
-def test_group_order_matches_original_layout(widget):
-    # logo, image selector, then every group in its original relative
-    # order, then the Analyze button last. Regression test for a bug where
-    # mixing self.append() with raw layout insertions silently reordered
-    # widgets added after the first raw insertion. No separate "Output
-    # Directory" section any more - select_outdir_btn now lives inside
-    # "Output Settings".
-    layout = widget._content_native.layout()
-    titles = []
-    for i in range(layout.count()):
-        wdg = layout.itemAt(i).widget()
-        toggle = getattr(wdg, "toggleButton", None)
-        titles.append(toggle().text() if toggle else type(wdg).__name__)
-
+def test_has_one_section_per_stage_with_run_button(widget):
+    titles = [c._toggle_btn.text() for c in widget._collapsibles.values()]
     assert titles == [
-        "QLabel",
-        "QWidget",
-        "Physical spacing",
-        "Extraction layers",
-        "Cleanup",
-        "Advanced features",
-        "Output settings",
+        "1 · Skeletonize",
+        "2 · Cleanup",
+        "3 · Measurements",
+        "Display",
+        "Export",
         "Recipe",
-        "QPushButton",
     ]
-    assert isinstance(layout.itemAt(layout.count() - 1).widget(), QPushButton)
+    assert set(widget.stage_run_buttons) == {SKELETONIZE, POSTPROCESS, FEATURES}
+    assert widget.mask_widget.label == "Input mask"
+    assert widget.spacing_widget.label == "Input mask spacing"
 
 
-def test_image_selector_label_preserved(widget):
-    from qtpy.QtWidgets import QLabel
-
-    labels = [lbl.text() for lbl in widget._content_native.findChildren(QLabel)]
-    assert "Input segmentation (labels layer)" in labels
-
-
-# -- logo ---------------------------------------------------------------
-
-
-def test_logo_is_first_widget_in_layout(widget):
-    layout = widget._content_native.layout()
-    from qtpy.QtWidgets import QLabel as _QLabel
-
-    assert isinstance(layout.itemAt(0).widget(), _QLabel)
+def test_settings_have_tooltips(widget):
+    for w in (
+        widget.junction_cleanup_widget,
+        widget.prune_spurs_widget,
+        widget.include_mask_radius_widget,
+        widget.fill_holes_widget,
+        widget.spacing_widget,
+        widget.keep_previous_widget,
+    ):
+        assert w.tooltip
 
 
-def test_logo_pixmap_loaded_and_scaled_small(widget):
-    from napari_maskel._napari import _LOGO_DISPLAY_HEIGHT
-
-    layout = widget._content_native.layout()
-    logo_label = layout.itemAt(0).widget()
-    pixmap = logo_label.pixmap()
-    assert pixmap is not None
-    assert not pixmap.isNull()
-    assert pixmap.height() == _LOGO_DISPLAY_HEIGHT
+def test_input_mask_list_excludes_plugin_layers(widget):
+    widget._on_run(SKELETONIZE)
+    widget.mask_widget.reset_choices()
+    assert [c for c in widget.mask_widget.choices if c is not None] == ["cells"]
 
 
-def test_logo_is_left_aligned(widget):
-    from qtpy.QtCore import Qt
-
-    layout = widget._content_native.layout()
-    logo_label = layout.itemAt(0).widget()
-    assert logo_label.alignment() & Qt.AlignLeft
-
-
-def test_show_preprocessed_ordered_before_prune_spurs_and_junction_cleanup(widget):
-    names = [w.name for w in widget._extraction_gui]
-    assert names.index("show_preprocessed") < names.index("prune_spurs")
-    assert names.index("show_preprocessed") < names.index("junction_cleanup")
+def test_spacing_prefilled_from_layer_scale(viewer):
+    viewer.layers["cells"].scale = (2.0, 0.5)
+    w = MaskAnalysisWidget(viewer)
+    w.mask_widget.reset_choices()
+    w.mask_widget.value = "cells"
+    assert w.spacing_widget.value == "2,0.5"
 
 
-def test_show_preprocessed_label(widget):
-    assert widget.show_preprocessed_widget.label == "Show preprocessed mask"
+def test_spacing_warning(widget):
+    widget.spacing_widget.value = "1,2,3"
+    assert widget.spacing_warning.visible
+    widget.spacing_widget.value = "1,2"
+    assert not widget.spacing_warning.visible
 
 
-def test_relabeled_widgets(widget):
-    assert widget.fill_holes_widget.label == "Fill holes in mask"
-    assert widget.junction_cleanup_widget.label == "Skeleton junction cleanup"
-    assert widget.prune_spurs_widget.label == "Prune skeleton spurs"
-    assert widget.load_btn.text == "Load recipe"
-    assert widget.save_btn.text == "Save recipe"
-    assert widget.analyze_btn.text == "Analyze mask"
+# -- running ----------------------------------------------------------------
 
 
-def test_prune_spurs_toggle_still_enables_dependents(widget):
-    """Reordering must not have disturbed the .changed.connect wiring."""
-    assert widget.min_spur_length_widget.enabled is False
-    assert widget.spur_iterations_widget.enabled is False
+def test_run_all_adds_skeleton_cleaned_and_feature_layers(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    assert set(_names(viewer)) == {
+        "cells",
+        "cells_skeleton",
+        "cells_skeleton_cleaned",
+        "cells_branches",
+        "cells_summary",
+    }
+    for layer in viewer.layers:
+        if layer.name != "cells":
+            assert layer.metadata[OUTPUT_METADATA_KEY]
+    assert _selected(widget.skeleton_widget) == "cells_skeleton"
+    assert _selected(widget.cleaned_widget) == "cells_skeleton_cleaned"
 
+
+def test_a_second_run_adds_numbered_layers(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget._on_run(SKELETONIZE)
+    names = set(_names(viewer))
+    for name in (
+        "cells_skeleton",
+        "cells_skeleton [1]",
+        "cells_skeleton_cleaned [1]",
+        "cells_branches [1]",
+        "cells_summary [1]",
+    ):
+        assert name in names
+    # the later stages now work on the newest results
+    assert _selected(widget.skeleton_widget) == "cells_skeleton [1]"
+    assert _selected(widget.cleaned_widget) == "cells_skeleton_cleaned [1]"
+
+
+def test_compare_two_cleanups_of_one_skeleton(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget.live_preview_widget.value = False
     widget.prune_spurs_widget.value = True
-    assert widget.min_spur_length_widget.enabled is True
-    assert widget.spur_iterations_widget.enabled is True
+    widget.min_spur_length_widget.value = 6.0
+    widget._on_run(POSTPROCESS)
+    plain = int((viewer.layers["cells_skeleton_cleaned"].data > 0).sum())
+    pruned = int((viewer.layers["cells_skeleton_cleaned [1]"].data > 0).sum())
+    assert pruned < plain
+    # both made from the same skeleton, which was not run again
+    assert "cells_skeleton [1]" not in _names(viewer)
 
-    widget.prune_spurs_widget.value = False
-    assert widget.min_spur_length_widget.enabled is False
-    assert widget.spur_iterations_widget.enabled is False
+
+def test_status_names_input_origin_and_setting_differences(widget):
+    assert _status(widget, SKELETONIZE) == "Nothing made from cells yet."
+    widget._on_run(SKELETONIZE)
+    assert _status(widget, SKELETONIZE) == (
+        "Newest: cells_skeleton, made with the current settings."
+    )
+    assert _status(widget, POSTPROCESS).startswith(
+        "Input cells_skeleton: made from cells."
+    )
+    widget.live_preview_widget.value = False
+    widget.prune_spurs_widget.value = True
+    status = _status(widget, POSTPROCESS)
+    assert "Newest: cells_skeleton_cleaned, made with other settings" in status
+    assert "prune_spurs: off -> on" in status
+    assert _status(widget, FEATURES).startswith(
+        "Input cells_skeleton_cleaned: made from cells_skeleton."
+    )
 
 
-def test_fill_holes_toggle_still_enables_show_preprocessed(widget):
-    assert widget.show_preprocessed_widget.enabled is False
+def test_status_follows_renamed_layers(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    viewer.layers["cells_skeleton"].name = "first try"
+    widget._refresh_status()
+    assert "made from first try" in _status(widget, FEATURES)
 
+
+def test_measurements_rerun_keeps_the_skeletons(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget.include_mask_radius_widget.value = True
+    widget._on_run(FEATURES)
+    assert "cells_branches [1]" in _names(viewer)
+    assert "cells_skeleton [1]" not in _names(viewer)
+    assert "cells_skeleton_cleaned [1]" not in _names(viewer)
+
+
+def test_replace_mode_overwrites_what_the_same_input_made(widget, viewer):
+    widget.keep_previous_widget.value = False
+    widget._on_run(SKELETONIZE)
+    order = _names(viewer)
     widget.fill_holes_widget.value = True
-    assert widget.show_preprocessed_widget.enabled is True
-
-    widget.fill_holes_widget.value = False
-    assert widget.show_preprocessed_widget.enabled is False
-
-
-# -- output directory warning ------------------------------------------------
-
-
-def test_output_dir_warning_visible_by_default(widget):
-    # write_skeleton_npy and write_summary_csv default to True, and no
-    # output directory is selected yet.
-    assert widget.output_dir_warning.visible is True
+    widget._on_run(SKELETONIZE)
+    assert _names(viewer) == order
+    assert _status(widget, SKELETONIZE) == (
+        "Newest: cells_skeleton, made with the current settings."
+    )
+    assert len(widget._results) == 3
 
 
-def test_output_dir_warning_hidden_when_no_write_option_active(widget):
-    for w in widget._write_option_widgets:
-        w.value = False
-    assert widget.output_dir_warning.visible is False
+def test_replace_mode_keeps_results_of_other_inputs(widget, viewer):
+    widget._on_run(SKELETONIZE)  # cells_skeleton ...
+    widget._on_run(SKELETONIZE)  # cells_skeleton [1] ...
+    widget.keep_previous_widget.value = False
+    widget.live_preview_widget.value = False
+    widget.prune_spurs_widget.value = True
+    widget._on_run(POSTPROCESS)  # from cells_skeleton [1]: replaces its cleaned [1]
+    names = _names(viewer)
+    assert "cells_skeleton_cleaned" in names
+    assert "cells_skeleton_cleaned [1]" in names
+    assert "cells_skeleton_cleaned [2]" not in names
 
 
-def test_output_dir_warning_hidden_once_output_dir_selected(widget):
-    assert widget.output_dir_warning.visible is True
-    widget._output_dir = "/tmp/fake"
-    widget._update_output_dir_controls()
-    assert widget.output_dir_warning.visible is False
+def test_live_preview_updates_one_preview_layer(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    count = len(viewer.layers)
+    widget.prune_spurs_widget.value = True
+    for length in (4.0, 6.0, 8.0):
+        widget.min_spur_length_widget.value = length
+        assert widget._live_timer.isActive()
+        widget._live_timer.stop()
+        widget._run_live_preview()
+    assert len(viewer.layers) == count + 1
+    assert "cells_skeleton cleanup preview" in _names(viewer)
+    # the preview is no input for measurements
+    assert "cells_skeleton cleanup preview" not in _choices(widget.cleaned_widget)
+    # running cleanup keeps the result and drops the preview
+    widget._on_run(POSTPROCESS)
+    assert "cells_skeleton cleanup preview" not in _names(viewer)
+    assert "cells_skeleton_cleaned [1]" in _names(viewer)
 
 
-def test_output_dir_warning_reappears_if_output_dir_cleared(widget):
-    widget._output_dir = "/tmp/fake"
-    widget._update_output_dir_controls()
-    assert widget.output_dir_warning.visible is False
-
-    widget._output_dir = None
-    widget._update_output_dir_controls()
-    assert widget.output_dir_warning.visible is True
-
-
-def test_output_dir_warning_reacts_to_any_single_write_option(widget):
-    for w in widget._write_option_widgets:
-        w.value = False
-    assert widget.output_dir_warning.visible is False
-
-    widget.write_graphml_widget.value = True
-    assert widget.output_dir_warning.visible is True
+def test_display_changes_need_no_rerun(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    n = len(widget._results)
+    # not shown during the run: built when first switched on
+    assert "cells_branch_and_end_nodes" not in _names(viewer)
+    widget.show_nodes_widget.value = True
+    assert viewer.layers["cells_branch_and_end_nodes"].visible
+    assert len(widget._results) == n
 
 
-def test_output_dir_button_disabled_when_no_write_option_active(widget):
-    assert widget.select_outdir_btn.enabled is True  # npy+summary csv default on
+def test_display_toggles_visibility_and_keeps_the_layer(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    summary = viewer.layers["cells_summary"]
+    summary.opacity = 0.3  # a change made by hand in napari
+    widget.show_summary_widget.value = False
+    assert viewer.layers["cells_summary"] is summary
+    assert not summary.visible
+    widget.show_summary_widget.value = True
+    assert viewer.layers["cells_summary"] is summary
+    assert summary.visible
+    assert summary.opacity == 0.3
 
-    for w in widget._write_option_widgets:
-        w.value = False
-    assert widget.select_outdir_btn.enabled is False
 
-    widget.write_graphml_widget.value = True
-    assert widget.select_outdir_btn.enabled is True
+def test_hiding_branches_hides_their_labels(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget.extract_branch_text_widget.value = True
+    assert viewer.layers["cells_branch_text"].visible
+    widget.show_branches_widget.value = False
+    assert not viewer.layers["cells_branches"].visible
+    assert not viewer.layers["cells_branch_text"].visible
 
 
-def test_output_dir_button_lives_in_output_settings_group(widget):
-    from qtpy.QtWidgets import QPushButton as QPB
+def test_display_acts_on_the_newest_measurement_only(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget._on_run(FEATURES)
+    widget.show_summary_widget.value = False
+    assert viewer.layers["cells_summary"].visible
+    assert not viewer.layers["cells_summary [1]"].visible
 
-    output_settings_native = widget._output_collapsible
-    buttons = [
-        b.text()
-        for b in output_settings_native.findChildren(QPB)
-        if b.text() == "Select output directory..."
+
+def test_recolor_branches(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget.branch_color_widget.value = "branch-distance"
+    assert viewer.layers["cells_branches"]._edge_color_property == "branch-distance"
+
+
+def test_spacing_becomes_layer_scale_and_input_scale(widget, viewer):
+    widget.spacing_widget.value = "2,1"
+    widget._on_run(SKELETONIZE)
+    assert tuple(viewer.layers["cells_skeleton"].scale) == (2.0, 1.0)
+    assert tuple(viewer.layers["cells_branches"].scale) == (2.0, 1.0)
+    assert tuple(viewer.layers["cells"].scale) == (2.0, 1.0)
+
+
+def test_show_preprocessed(widget, viewer):
+    widget.fill_holes_widget.value = True
+    widget.show_preprocessed_widget.value = True
+    widget._on_run(SKELETONIZE)
+    layer = viewer.layers["cells_preprocessed"]
+    widget.show_preprocessed_widget.value = False
+    assert not layer.visible
+    widget.show_preprocessed_widget.value = True
+    assert viewer.layers["cells_preprocessed"] is layer
+    assert layer.visible
+
+
+def test_preprocessed_mask_built_when_first_shown(widget, viewer):
+    widget.fill_holes_widget.value = True
+    widget._on_run(SKELETONIZE)
+    assert "cells_preprocessed" not in _names(viewer)
+    widget.show_preprocessed_widget.value = True
+    assert viewer.layers["cells_preprocessed"].visible
+
+
+def test_failed_run_reports_and_unlocks(widget, monkeypatch):
+    shown = []
+    monkeypatch.setattr("napari_maskel._napari.show_error", shown.append)
+
+    def broken(*args, **kwargs):
+        raise ValueError("thinning broke")
+
+    monkeypatch.setattr("napari_maskel._stages.skeletonize", broken)
+    widget._on_run(SKELETONIZE)
+    assert widget._worker is None
+    assert shown and "thinning broke" in shown[0]
+    assert widget.stage_indicator.phase == IDLE
+    # the widget accepts the next run
+    monkeypatch.undo()
+    widget._on_run(SKELETONIZE)
+    assert len(widget._results) == 3
+
+
+# -- several masks ------------------------------------------------------------
+
+
+@pytest.fixture
+def two_masks(viewer):
+    viewer.add_layer(Labels(two_object_mask(), name="vessels"))
+    w = MaskAnalysisWidget(viewer)
+    w._use_threads = False
+    w.mask_widget.reset_choices()
+    yield w
+    w.close()
+
+
+def _run_mask(w, name):
+    w.mask_widget.value = name
+    w._on_run(SKELETONIZE)
+
+
+def test_each_mask_gets_its_own_layers(two_masks, viewer):
+    _run_mask(two_masks, "cells")
+    _run_mask(two_masks, "vessels")
+    names = set(_names(viewer))
+    for name in ("cells", "vessels"):
+        assert {
+            f"{name}_skeleton",
+            f"{name}_skeleton_cleaned",
+            f"{name}_branches",
+        } <= names
+
+
+def test_inputs_can_be_picked_by_name(two_masks, viewer):
+    _run_mask(two_masks, "cells")
+    _run_mask(two_masks, "vessels")
+    assert sorted(_choices(two_masks.skeleton_widget)) == [
+        "cells_skeleton",
+        "vessels_skeleton",
     ]
-    assert buttons == ["Select output directory..."]
+    two_masks.skeleton_widget.native.setCurrentText("cells_skeleton")
+    two_masks._on_run(POSTPROCESS)
+    assert "cells_skeleton_cleaned [1]" in _names(viewer)
+    assert "vessels_skeleton_cleaned [1]" not in _names(viewer)
 
 
-def test_selecting_output_dir_preserves_path_after_disable_and_reenable(widget):
-    widget._output_dir = "/tmp/fake"
-    widget.select_outdir_btn.text = "/tmp/fake"
+def test_deleted_layers_leave_the_input_lists(two_masks, viewer):
+    _run_mask(two_masks, "cells")
+    viewer.layers.remove("cells_skeleton")
+    two_masks._reset_input_choices()
+    assert "cells_skeleton" not in _choices(two_masks.skeleton_widget)
 
-    for w in widget._write_option_widgets:
-        w.value = False
-    assert widget.select_outdir_btn.enabled is False
-    assert widget._output_dir == "/tmp/fake"
 
+# -- export, loading, recipes -------------------------------------------------
+
+
+def test_export_writes_voxel_lists_and_tables(widget, tmp_path):
+    widget._on_run(SKELETONIZE)
+    widget._output_dir = tmp_path
+    widget.write_branch_csv_widget.value = True
+    written = {p.name for p in widget._on_export()}
+    assert {
+        "cells_voxels.h5",
+        "cells_voxels_post.h5",
+        "cells_summary.csv",
+        "cells_branches.csv",
+    } <= written
+
+
+def test_export_of_a_numbered_result_has_numbered_files(widget, tmp_path):
+    widget._on_run(SKELETONIZE)
+    widget._on_run(SKELETONIZE)
+    widget._output_dir = tmp_path
+    written = {p.name for p in widget._on_export()}
+    assert {
+        "cells_1_voxels.h5",
+        "cells_1_voxels_post.h5",
+        "cells_1_summary.csv",
+    } <= written
+
+
+def test_load_saved_skeleton_continues_at_cleanup(widget, tmp_path):
+    widget.prune_spurs_widget.value = True
+    widget._on_run(SKELETONIZE)
+    widget._output_dir = tmp_path
+    widget._on_export()
+
+    other = FakeViewer()
+    w = MaskAnalysisWidget(other)
+    w._use_threads = False
+    result = w.load_skeleton(tmp_path / "cells" / "cells_voxels.h5")
+    assert result.stage == SKELETONIZE
+    assert _selected(w.skeleton_widget) == "cells_skeleton"
+    assert w.prune_spurs_widget.value is True  # settings taken from the file
+    assert not w.stage_run_buttons[SKELETONIZE].enabled
+    assert w.stage_run_buttons[POSTPROCESS].enabled
+    assert "loaded from cells_voxels.h5" in _status(w, POSTPROCESS)
+
+    w._on_run(POSTPROCESS)
+    assert {"cells_skeleton_cleaned", "cells_branches"} <= set(_names(other))
+
+
+def test_loading_a_file_twice_numbers_it(widget, viewer, tmp_path):
+    widget._on_run(SKELETONIZE)
+    widget._output_dir = tmp_path
+    widget._on_export()
+    widget.load_skeleton(tmp_path / "cells" / "cells_voxels_post.h5")
+    assert "cells_skeleton_cleaned [1]" in _names(viewer)
+    assert _selected(widget.cleaned_widget) == "cells_skeleton_cleaned [1]"
+
+
+def test_recipe_roundtrip(widget, tmp_path):
+    widget.fill_holes_widget.value = True
+    widget.closing_radius_widget.value = 2
+    widget.prune_spurs_widget.value = True
+    widget.min_spur_length_widget.value = 4.0
+    widget.include_mask_radius_widget.value = True
     widget.write_graphml_widget.value = True
-    assert widget.select_outdir_btn.enabled is True
-    assert widget._output_dir == "/tmp/fake"
-    assert widget.output_dir_warning.visible is False
-
-
-# -- networkx graph export ---------------------------------------------------
-
-
-def test_write_networkx_graph_widget_label(widget):
-    assert widget.write_networkx_graph_widget.label == "Write networkx graph (.pkl)"
-
-
-def test_write_networkx_graph_is_a_write_option(widget):
-    assert widget.write_networkx_graph_widget in widget._write_option_widgets
-
-
-# -- checkbox text actually rendered on the native Qt widget -----------------
-#
-# CheckBox is the one magicgui widget type that displays its own caption
-# directly on the native Qt control via a separate `.text` attribute, rather
-# than through the external QLabel that `.label` normally controls - so
-# `widget.label == "..."` alone (as asserted above) can pass even when the
-# *rendered* checkbox still shows old/auto-derived text. These checks catch
-# that class of bug by reading `.native.text()`, what a user actually sees.
-_CHECKBOX_LABELS = {
-    "extract_branches_widget": "Extract branch features",
-    "extract_branch_text_widget": "Add branch labels",
-    "extract_summary_widget": "Extract object-level features",
-    "extract_nodes_widget": "Extract node features",
-    "fill_holes_widget": "Fill holes in mask",
-    "show_preprocessed_widget": "Show preprocessed mask",
-    "junction_cleanup_widget": "Skeleton junction cleanup",
-    "prune_spurs_widget": "Prune skeleton spurs",
-    "write_skeleton_npy_widget": "Write skeleton (.npy)",
-    "write_skeleton_png_widget": "Write skeleton (.png)",
-    "write_summary_csv_widget": "Write summary csv",
-    "write_radius_widget": "Write radius matrix (.npy)",
-    "write_branch_csv_widget": "Write branch csv",
-    "write_node_csv_widget": "Write node csv",
-    "write_graphml_widget": "Write graph (.graphml)",
-    "write_networkx_graph_widget": "Write networkx graph (.pkl)",
-}
-
-
-@pytest.mark.parametrize("attr_name, expected", _CHECKBOX_LABELS.items())
-def test_checkbox_native_text_matches_intended_label(widget, attr_name, expected):
-    checkbox = getattr(widget, attr_name)
-    assert checkbox.native.text() == expected
-    assert checkbox.label == expected
-
-
-def test_write_networkx_graph_round_trips_through_pipeline_config(widget):
-    widget.write_networkx_graph_widget.value = True
     config = widget._get_current_pipeline_config()
-    assert config.output.write_networkx_graph is True
+    path = tmp_path / "recipe.json"
+    save_pipeline_config(config, path)
 
-    fresh = MaskAnalysisWidget(MagicMock())
-    try:
-        fresh._set_pipeline_config(config)
-        assert fresh.write_networkx_graph_widget.value is True
-    finally:
-        fresh.close()
-
-
-# -- image shape label -------------------------------------------------------
+    fresh = widget._get_current_pipeline_config()
+    fresh = dataclasses.replace(fresh, preprocessing=PipelineConfig().preprocessing)
+    widget._set_pipeline_config(fresh)
+    assert widget.fill_holes_widget.value is False
+    widget._set_pipeline_config(load_pipeline_config(path))
+    assert widget._get_current_pipeline_config() == config
 
 
-def test_image_shape_label_empty_with_no_image_selected(widget):
-    assert widget.image_shape_label.value == ""
-
-
-def test_image_shape_label_shows_shape_on_image_change(widget):
-    layer = _mock_layer((12, 34, 56))
-    _select_image(widget, layer)
-    widget.image_widget.changed.emit(layer)
-    assert "(12, 34, 56)" in widget.image_shape_label.value
-
-
-def test_image_dependent_widgets_sync_for_a_pre_selected_image(widget):
-    # image_widget can already hold a layer at construction time (magicgui
-    # auto-selects one of its choices) without any .changed signal ever
-    # having fired for it - _sync_image_dependent_widgets is what backfills
-    # the shape label / default spacing / spacing warning for that case,
-    # so call it directly rather than through _select_image (which fires
-    # .changed and would mask a regression here).
-    layer = _mock_layer((12, 34, 56))
-    widget.image_widget.choices = (layer,)
-    widget.image_widget.value = layer
-    widget.image_shape_label.value = ""
-    widget.spacing_widget.value = ""
-
-    widget._sync_image_dependent_widgets()
-
-    assert "(12, 34, 56)" in widget.image_shape_label.value
-    assert widget.spacing_widget.value == "1,1,1"
-
-
-def test_image_shape_label_wraps_instead_of_overflowing(widget):
-    # Word wrap alone isn't enough - magicgui's Label backend hard-codes
-    # QSizePolicy.Fixed on both axes, so the label is always sized to its
-    # own unconstrained (one-line) sizeHint and never shrunk by the layout
-    # no matter what setWordWrap() says. The horizontal policy has to be
-    # overridden too (see _prepare_wrapping_label) or the widget's real
-    # bounding box still silently grows past the dock panel instead of
-    # wrapping, and the overflow just runs off-screen.
-    from qtpy.QtCore import Qt
-    from qtpy.QtWidgets import QSizePolicy
-
-    native = widget.image_shape_label.native
-    assert native.wordWrap() is True
-    assert native.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
-    assert native.alignment() & Qt.AlignLeft
-
-
-# -- dependent widgets auto-uncheck ------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "parent_name,dependent_name",
-    [
-        ("extract_branches_widget", "extract_branch_text_widget"),
-        ("extract_branches_widget", "write_branch_csv_widget"),
-        ("include_mask_radius_widget", "write_radius_widget"),
-        ("extract_summary_widget", "write_summary_csv_widget"),
-        ("extract_nodes_widget", "write_node_csv_widget"),
-    ],
-)
-def test_dependent_checkbox_auto_unchecks_when_parent_turns_off(
-    widget, parent_name, dependent_name
-):
-    parent = getattr(widget, parent_name)
-    dependent = getattr(widget, dependent_name)
-
-    parent.value = True
-    dependent.value = True
-    assert dependent.enabled is True
-
-    parent.value = False
-    assert dependent.enabled is False
-    assert dependent.value is False
-
-
-def test_show_preprocessed_auto_unchecks_when_fill_holes_and_closing_off(widget):
-    widget.fill_holes_widget.value = True
-    widget.show_preprocessed_widget.value = True
-    assert widget.show_preprocessed_widget.enabled is True
-
-    widget.fill_holes_widget.value = False
-    assert widget.show_preprocessed_widget.enabled is False
-    assert widget.show_preprocessed_widget.value is False
-
-
-def test_show_preprocessed_stays_enabled_via_closing_iterations_alone(widget):
-    widget.closing_iterations_widget.value = 2
-    widget.show_preprocessed_widget.value = True
-
-    widget.fill_holes_widget.value = True
-    widget.fill_holes_widget.value = False
-    assert widget.show_preprocessed_widget.enabled is True
-    assert widget.show_preprocessed_widget.value is True
-
-
-def test_loading_config_with_inconsistent_state_is_reconciled(widget):
-    config = PipelineConfig(
-        extraction=ExtractionConfig(mask_radius=False),
-        output=OutputConfig(write_radius=True),
-    )
+def test_setting_a_recipe_does_not_trigger_live_preview(widget):
+    widget._on_run(SKELETONIZE)
+    config = widget._get_current_pipeline_config()
+    config.postprocessing.prune_spurs = True
     widget._set_pipeline_config(config)
-    assert widget.write_radius_widget.value is False
-    assert widget.write_radius_widget.enabled is False
+    assert not widget._live_timer.isActive()
+    assert widget.live_preview_widget.value is True
 
 
-# -- spacing field ----------------------------------------------------------
+def test_threaded_run_finishes_and_queues_a_second_request(widget, viewer):
+    import time
 
+    from qtpy.QtWidgets import QApplication
 
-def test_spacing_field_defaults_to_empty_string(widget):
-    assert widget.spacing_widget.value == ""
-
-
-def test_spacing_warning_hidden_by_default(widget):
-    assert widget.spacing_warning.visible is False
-
-
-def test_spacing_warning_wraps_instead_of_overflowing(widget):
-    from qtpy.QtCore import Qt
-    from qtpy.QtWidgets import QSizePolicy
-
-    native = widget.spacing_warning.native
-    assert native.wordWrap() is True
-    assert native.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
-    assert native.alignment() & Qt.AlignLeft
-
-
-def test_get_current_spacing_none_with_no_image_selected(widget):
-    assert widget.image_widget.value is None
-    assert widget._get_current_spacing() is None
-
-
-def test_get_current_spacing_parses_valid_value(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "2.0,0.5"
-    assert widget._get_current_spacing() == (2.0, 0.5)
-
-
-def test_get_current_spacing_falls_back_on_dimension_mismatch(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "1.0,1.0,1.0"
-    assert widget._get_current_spacing() is None
-
-
-def test_get_current_spacing_falls_back_on_unparsable_text(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "not,numbers"
-    assert widget._get_current_spacing() is None
-
-
-def test_spacing_warning_visible_on_invalid_input(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "1.0,1.0,1.0"
-    widget.spacing_widget.changed.emit(widget.spacing_widget.value)
-    assert widget.spacing_warning.visible is True
-
-
-def test_spacing_warning_hidden_on_valid_input(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "1.0,1.0,1.0"
-    widget.spacing_widget.changed.emit(widget.spacing_widget.value)
-    assert widget.spacing_warning.visible is True
-
-    widget.spacing_widget.value = "1.0,1.0"
-    widget.spacing_widget.changed.emit(widget.spacing_widget.value)
-    assert widget.spacing_warning.visible is False
-
-
-def test_pipeline_config_round_trip_preserves_spacing(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "2.0,0.5"
-
-    config = widget._get_current_pipeline_config()
-    assert config.extraction.spacing == (2.0, 0.5)
-
-    fresh = MaskAnalysisWidget(MagicMock())
-    try:
-        fresh._set_pipeline_config(config)
-        assert fresh.spacing_widget.value == "2.0,0.5"
-    finally:
-        fresh.close()
-
-
-def test_set_pipeline_config_with_none_spacing_clears_field(widget):
-    widget.spacing_widget.value = "2.0,0.5"
-    config = PipelineConfig(
-        extraction=ExtractionConfig(spacing=None), output=OutputConfig()
-    )
-    widget._set_pipeline_config(config)
-    assert widget.spacing_widget.value == ""
-
-
-def test_invalid_spacing_not_included_in_pipeline_config(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "1.0,1.0,1.0"  # wrong ndim for a 2D image
-    config = widget._get_current_pipeline_config()
-    assert config.extraction.spacing is None
-
-
-def test_spacing_field_defaults_from_layer_scale_on_image_change(widget):
-    layer = _mock_layer((10, 10, 10))
-    layer.scale = (2.0, 0.5, 0.5)
-    _select_image(widget, layer)
-    widget.image_widget.changed.emit(layer)
-    assert widget.spacing_widget.value == "2,0.5,0.5"
-
-
-# -- fractal-dimension anisotropic-spacing warning ---------------------------
-
-
-def test_fractal_anisotropic_warning_hidden_by_default(widget):
-    assert widget.fractal_anisotropic_warning.visible is False
-
-
-def test_fractal_anisotropic_warning_shown_when_fractal_and_anisotropic(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "2.0,0.5"
-    widget.spacing_widget.changed.emit(widget.spacing_widget.value)
-    widget.include_fractal_widget.value = True
-    assert widget.fractal_anisotropic_warning.visible is True
-
-
-def test_fractal_anisotropic_warning_hidden_for_isotropic_spacing(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "2.0,2.0"
-    widget.spacing_widget.changed.emit(widget.spacing_widget.value)
-    widget.include_fractal_widget.value = True
-    assert widget.fractal_anisotropic_warning.visible is False
-
-
-def test_fractal_anisotropic_warning_hidden_when_fractal_disabled(widget):
-    _select_image(widget, _mock_layer((10, 10)))
-    widget.spacing_widget.value = "2.0,0.5"
-    widget.spacing_widget.changed.emit(widget.spacing_widget.value)
-    widget.include_fractal_widget.value = True
-    assert widget.fractal_anisotropic_warning.visible is True
-
-    widget.include_fractal_widget.value = False
-    assert widget.fractal_anisotropic_warning.visible is False
-
-
-# -- _on_analyze --------------------------------------------------------------
-
-
-class TestOnAnalyze:
-    def test_no_image_selected_does_nothing(self, widget):
-        assert widget.image_widget.value is None  # no layer selected yet
-        widget._on_analyze()
-        widget.viewer.add_layer.assert_not_called()
-
-    def test_happy_path_adds_layers(self, widget):
-        layer = _real_image_layer(_small_cross_mask())
-        _select_image(widget, layer)
-        widget.extract_branches_widget.value = True
-
-        widget._on_analyze()
-
-        assert widget.viewer.add_layer.called
-
-    def test_show_preprocessed_adds_extra_layer(self, widget):
-        layer = _real_image_layer(_small_cross_mask())
-        _select_image(widget, layer)
-        widget.fill_holes_widget.value = True
-        widget.show_preprocessed_widget.value = True
-
-        widget._on_analyze()
-
-        added_names = [
-            call.args[0].name for call in widget.viewer.add_layer.call_args_list
-        ]
-        assert f"{layer.name}_preprocessed" in added_names
-
-    def test_layer_create_failure_for_one_layer_does_not_abort_others(
-        self, widget, monkeypatch
+    widget._use_threads = True
+    widget._on_run(SKELETONIZE)
+    assert widget._worker is not None
+    # a request while running waits for the current run
+    widget._on_run(SKELETONIZE)
+    assert widget._pending is not None
+    deadline = time.monotonic() + 60
+    while (widget._worker is not None or widget._pending is not None) and (
+        time.monotonic() < deadline
     ):
-        layer = _real_image_layer(_small_cross_mask())
-        _select_image(widget, layer)
-        widget.extract_branches_widget.value = True
-
-        real_create = napari_maskel_module.Layer.create
-
-        def flaky_create(data, meta, layer_type):
-            if meta.get("name", "").endswith("_branches"):
-                raise ValueError("boom")
-            return real_create(data, meta, layer_type)
-
-        monkeypatch.setattr(
-            napari_maskel_module.Layer, "create", staticmethod(flaky_create)
-        )
-        infos = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_info", lambda m: infos.append(m)
-        )
-
-        widget._on_analyze()  # must not raise
-
-        assert any("Failed to add layer" in m and "_branches" in m for m in infos)
-        assert widget.viewer.add_layer.called  # other layers still got through
-
-    def test_output_dir_set_writes_files(self, widget, tmp_path):
-        layer = _real_image_layer(_small_cross_mask())
-        _select_image(widget, layer)
-        widget._output_dir = tmp_path
-
-        widget._on_analyze()
-
-        out_dir = tmp_path / layer.name
-        assert out_dir.exists()
-        assert (out_dir / f"{layer.name}_skeleton.npy").exists()
-
-    def test_output_write_failure_reports_distinct_message(
-        self, widget, tmp_path, monkeypatch
-    ):
-        layer = _real_image_layer(_small_cross_mask())
-        _select_image(widget, layer)
-        widget._output_dir = tmp_path
-
-        def boom(*a, **k):
-            raise OSError("disk full")
-
-        monkeypatch.setattr(napari_maskel_module, "save_analysis_outputs", boom)
-        errors = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_analyze()  # must not raise
-
-        assert len(errors) == 1
-        assert "saving results failed" in errors[0]
-        assert "Analysis failed" not in errors[0]
-
-    def test_analysis_failure_reports_analysis_failed(self, widget, monkeypatch):
-        layer = _real_image_layer(_small_cross_mask())
-        _select_image(widget, layer)
-
-        def boom(mask, config):
-            raise ValueError("bad mask")
-
-        monkeypatch.setattr(napari_maskel_module, "analyze_segmentation_mask", boom)
-        errors = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_analyze()
-
-        assert len(errors) == 1
-        assert "Analysis failed" in errors[0]
-
-
-# -- config load/save/output-dir dialogs --------------------------------------
-
-
-class TestOnLoadConfig:
-    def test_cancel_is_a_noop(self, widget, monkeypatch):
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getOpenFileName",
-            lambda *a, **k: ("", ""),
-        )
-        infos, errors = [], []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_info", lambda m: infos.append(m)
-        )
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_load_config()
-
-        assert infos == []
-        assert errors == []
-
-    def test_success_updates_widget_state(self, widget, monkeypatch, tmp_path):
-        config = PipelineConfig(
-            extraction=ExtractionConfig(branches=True), output=OutputConfig()
-        )
-        path = tmp_path / "recipe.json"
-        save_pipeline_config(config, path)
-
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getOpenFileName",
-            lambda *a, **k: (str(path), ""),
-        )
-        infos = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_info", lambda m: infos.append(m)
-        )
-
-        widget._on_load_config()
-
-        assert widget.extract_branches_widget.value is True
-        assert infos == ["Configuration loaded"]
-
-    def test_malformed_json_reports_error_instead_of_crashing(
-        self, widget, monkeypatch, tmp_path
-    ):
-        # "extraction" present but not an object - PipelineConfig.from_dict
-        # raises TypeError for this (not ValueError), which is exactly what
-        # the widened except clause now catches instead of crashing.
-        path = tmp_path / "bad.json"
-        path.write_text('{"schema_version": 6, "extraction": "oops", "output": {}}')
-
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getOpenFileName",
-            lambda *a, **k: (str(path), ""),
-        )
-        errors = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_load_config()  # must not raise
-
-        assert len(errors) == 1
-        assert "Failed to load config" in errors[0]
-
-    def test_nonexistent_file_reports_error(self, widget, monkeypatch, tmp_path):
-        path = tmp_path / "missing.json"
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getOpenFileName",
-            lambda *a, **k: (str(path), ""),
-        )
-        errors = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_load_config()
-
-        assert len(errors) == 1
-        assert "Failed to load config" in errors[0]
-
-
-class TestOnSaveConfig:
-    def test_cancel_is_a_noop(self, widget, monkeypatch):
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getSaveFileName",
-            lambda *a, **k: ("", ""),
-        )
-        infos, errors = [], []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_info", lambda m: infos.append(m)
-        )
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_save_config()
-
-        assert infos == []
-        assert errors == []
-
-    def test_success_writes_real_file(self, widget, monkeypatch, tmp_path):
-        widget.extract_branches_widget.value = True
-        path = tmp_path / "out.json"
-
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getSaveFileName",
-            lambda *a, **k: (str(path), ""),
-        )
-        infos = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_info", lambda m: infos.append(m)
-        )
-
-        widget._on_save_config()
-
-        assert path.exists()
-        saved = json.loads(path.read_text())
-        assert saved["extraction"]["branches"] is True
-        assert infos == [f"Configuration saved to {path}"]
-
-    def test_failure_reports_error(self, widget, monkeypatch, tmp_path):
-        path = tmp_path / "out.json"
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getSaveFileName",
-            lambda *a, **k: (str(path), ""),
-        )
-
-        def boom(*a, **k):
-            raise OSError("disk full")
-
-        monkeypatch.setattr(napari_maskel_module, "save_pipeline_config", boom)
-        errors = []
-        monkeypatch.setattr(
-            napari_maskel_module, "show_error", lambda m: errors.append(m)
-        )
-
-        widget._on_save_config()
-
-        assert len(errors) == 1
-        assert "Failed to save config" in errors[0]
-
-
-class TestOnSelectOutputDir:
-    def test_cancel_leaves_output_dir_unset(self, widget, monkeypatch):
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog, "getExistingDirectory", lambda *a, **k: ""
-        )
-        widget._on_select_output_dir()
-        assert widget._output_dir is None
-
-    def test_success_sets_output_dir_and_updates_button(
-        self, widget, monkeypatch, tmp_path
-    ):
-        monkeypatch.setattr(
-            napari_maskel_module.QFileDialog,
-            "getExistingDirectory",
-            lambda *a, **k: str(tmp_path),
-        )
-        widget._on_select_output_dir()
-        assert widget._output_dir == tmp_path
-        assert widget.select_outdir_btn.text == str(tmp_path)
-
-
-# -- _recolor_branch_layers ----------------------------------------------------
-
-
-class TestRecolorBranchLayers:
-    @staticmethod
-    def _branch_layer(name, tortuosity_values):
-        data = [np.array([[0, 0], [1, i + 1]]) for i in range(len(tortuosity_values))]
-        return Shapes(
-            data=data,
-            shape_type="line",
-            properties={"tortuosity": tortuosity_values},
-            name=name,
-        )
-
-    def test_non_matching_layer_is_skipped_without_error(self, widget):
-        layer = self._branch_layer("something_else", [1.0, 2.0])
-        widget.viewer.layers = [layer]
-        widget.branch_color_widget.value = "tortuosity"
-        widget._recolor_branch_layers()  # must not raise
-
-    def test_non_shapes_layer_is_skipped_without_error(self, widget):
-        # Distinct from the name-mismatch case above: exercises the
-        # isinstance(layer, Shapes) half of the guard's `or`, not the
-        # name.endswith("_branches") half - a non-Shapes layer (e.g. a
-        # Labels layer someone happened to name "..._branches") must be
-        # skipped too, not just one with the wrong Shapes.
-        layer = MagicMock()
-        layer.name = "obj_branches"
-        widget.viewer.layers = [layer]
-        widget.branch_color_widget.value = "tortuosity"
-        widget._recolor_branch_layers()  # must not raise
-
-    def test_numeric_property_with_spread_uses_colormap(self, widget):
-        layer = self._branch_layer("img_branches", [1.0, 2.0, 5.0])
-        widget.viewer.layers = [layer]
-        widget.branch_color_widget.value = "tortuosity"
-
-        widget._recolor_branch_layers()
-
-        assert layer.edge_color_mode == "colormap"
-        assert layer.edge_colormap.name == "turbo"
-        assert layer.edge_contrast_limits == (1.0, 5.0)
-
-    def test_constant_property_falls_back_to_flat_color(self, widget):
-        layer = self._branch_layer("img_branches", [3.0, 3.0, 3.0])
-        widget.viewer.layers = [layer]
-        widget.branch_color_widget.value = "tortuosity"
-
-        widget._recolor_branch_layers()
-
-        assert layer.edge_color_mode == "direct"
-
-    def test_missing_property_falls_back_to_flat_color(self, widget):
-        layer = self._branch_layer("img_branches", [1.0, 2.0])
-        widget.viewer.layers = [layer]
-        widget.branch_color_widget.value = "mean_radius"  # not on this layer
-
-        widget._recolor_branch_layers()
-
-        assert layer.edge_color_mode == "direct"
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert widget._worker is None
+    assert {"cells_branches", "cells_branches [1]"} <= set(_names(viewer))
+
+
+# -- stage indicator ----------------------------------------------------------------
+
+
+def test_run_all_and_indicator_sit_right_under_the_logo(widget):
+    layout = widget._content_native.layout()
+    order = [layout.itemAt(i).widget() for i in range(4)]
+    assert order == [
+        widget.logo,
+        widget.run_all_btn.native,
+        widget.stage_indicator,
+        widget.keep_previous_widget.native,
+    ]
+    assert widget.run_all_btn.text == "Run all 3 stages"
+
+
+def _phases_during(widget, stage):
+    seen = []
+    original = widget._on_stage_event
+
+    def spy(event):
+        original(event)
+        if event[0] == "started":
+            seen.append(widget.stage_indicator.phase)
+
+    widget._on_stage_event = spy
+    widget._on_run(stage)
+    return seen
+
+
+def test_indicator_follows_each_stage_then_clears(widget):
+    indicator = widget.stage_indicator
+    assert indicator.phase == IDLE and indicator.text == ""
+    assert _phases_during(widget, SKELETONIZE) == [SKELETONIZE, POSTPROCESS, FEATURES]
+    assert indicator.phase == IDLE and indicator.text == ""
+
+
+def test_indicator_starts_at_the_stage_a_run_starts_at(widget):
+    widget._on_run(SKELETONIZE)
+    assert _phases_during(widget, FEATURES) == [FEATURES]
+
+
+def test_live_preview_leaves_the_indicator_alone(widget):
+    widget._on_run(SKELETONIZE)
+    phases = []
+    widget.stage_indicator.set_phase = phases.append
+    widget.prune_spurs_widget.value = True
+    widget._live_timer.stop()
+    widget._run_live_preview()
+    assert phases == []
+
+
+def test_indicator_names_the_running_stage(widget):
+    indicator = widget.stage_indicator
+    for stage, verb in {
+        SKELETONIZE: "1/3 Skeletonizing…",
+        POSTPROCESS: "2/3 Cleaning…",
+        FEATURES: "3/3 Measuring…",
+    }.items():
+        indicator.set_phase(stage)
+        assert indicator.text == verb
+        assert not indicator.icon.pixmap().isNull()
+    indicator.set_phase(IDLE)
+    assert indicator.text == ""
