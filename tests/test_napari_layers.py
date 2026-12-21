@@ -15,6 +15,7 @@ from napari_maskel.napari_layers import (
     branch_edge_color,
     feature_layers,
     parse_spacing_input,
+    shared_color_limits,
     skeleton_layers,
 )
 
@@ -141,6 +142,14 @@ class TestFeatureLayers:
     def test_branch_colour_falls_back_without_spread(self):
         assert branch_edge_color({"x": [1.0, 1.0]}, "x") == {"edge_color": "#30d5c8"}
         assert branch_edge_color({"x": [1.0, 2.0]}, "x")["edge_color"] == "x"
+
+    def test_shared_colour_limits_span_all_layers(self):
+        tables = [{"x": [1.0, 1.0]}, {"x": [0.5, 3.0, float("nan")]}, None]
+        assert shared_color_limits(tables, "x") == (0.5, 3.0)
+        assert shared_color_limits([{"x": [2.0]}, {"x": [2.0]}], "x") is None
+        # a layer without spread of its own is still coloured on the shared scale
+        kwargs = branch_edge_color({"x": [1.0, 1.0]}, "x", (0.5, 3.0))
+        assert kwargs["edge_contrast_limits"] == (0.5, 3.0)
 
 
 class TestLayerMarkerScale:

@@ -236,20 +236,45 @@ def feature_layers(
     return layers
 
 
-def branch_edge_color(
-    properties: pd.DataFrame | dict | None, prop: str
-) -> dict[str, object]:
-    """Shapes keyword arguments colouring branches by *prop*, or a flat colour if it has no spread."""
+def _finite(properties: pd.DataFrame | dict | None, prop: str) -> np.ndarray:
     values = None if properties is None else properties.get(prop)
-    if values is not None:
-        numeric = np.asarray(values, dtype=float)
-        finite = numeric[np.isfinite(numeric)]
-        if finite.size > 1 and float(np.min(finite)) < float(np.max(finite)):
-            return {
-                "edge_color": prop,
-                "edge_colormap": "turbo",
-                "edge_contrast_limits": (float(np.min(finite)), float(np.max(finite))),
-            }
+    if values is None:
+        return np.empty(0)
+    numeric = np.asarray(values, dtype=float)
+    return numeric[np.isfinite(numeric)]
+
+
+def shared_color_limits(
+    tables: list[pd.DataFrame | dict | None], prop: str
+) -> tuple[float, float] | None:
+    """The range of *prop* over all *tables*, so layers coloured with it share one scale.
+
+    None if *prop* has no spread across them.
+    """
+    values = np.concatenate([_finite(t, prop) for t in tables] or [np.empty(0)])
+    if values.size > 1 and float(values.min()) < float(values.max()):
+        return float(values.min()), float(values.max())
+    return None
+
+
+def branch_edge_color(
+    properties: pd.DataFrame | dict | None,
+    prop: str,
+    limits: tuple[float, float] | None = None,
+) -> dict[str, object]:
+    """Shapes keyword arguments colouring branches by *prop*, or a flat colour if it has no spread.
+
+    *limits* (see `shared_color_limits`) puts several layers on one colour
+    scale; by default the layer's own range is used.
+    """
+    if limits is None:
+        limits = shared_color_limits([properties], prop)
+    if limits is not None and _finite(properties, prop).size:
+        return {
+            "edge_color": prop,
+            "edge_colormap": "turbo",
+            "edge_contrast_limits": limits,
+        }
     return {"edge_color": "#30d5c8"}
 
 
