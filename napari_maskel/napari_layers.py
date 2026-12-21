@@ -1,13 +1,16 @@
-"""High-level napari-layer extraction API."""
+"""napari layers built from maskel's stage results (voxel lists and label features)."""
 
 import inspect
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
-from maskel.config import ExtractionConfig
-from maskel.pipeline import AnalysisResult, ObjectResult
+from maskel.features import LabelFeatures
+from maskel.io.voxels import VoxelList
 from napari.layers import Points
+
+from napari_maskel._stages import skeleton_labels, skeleton_radii
 
 if TYPE_CHECKING:
     from napari.types import LayerDataTuple  # noqa: F401
@@ -20,7 +23,7 @@ def parse_spacing_input(
 
     A standalone, pure function (no Qt/napari dependency) so it's
     unit-testable without a real napari viewer - the widget calls this both
-    to validate on change and to build the `ExtractionConfig` at analyze
+    to validate on change and to build the `PipelineConfig` at run
     time, showing an inline warning label instead of the CLI's stderr
     warning when the input is invalid.
 
@@ -116,283 +119,286 @@ def _proportional_edge_width(image_shape: tuple[int, ...]) -> float:
     return max(1.0, max(image_shape) / 500.0)
 
 
-def extract_skeleton_layers(
-    result: AnalysisResult,
+# Every layer the plugin makes carries this in its metadata, so it can find
+# (and replace) its own layers and keep them out of the input list.
+OUTPUT_METADATA_KEY = "maskel_output"
+
+# Layer name suffixes: the skeleton of stage 1 and its preprocessed mask, the
+# cleaned skeleton of stage 2, and the layers of stage 3
+SKELETON_SUFFIX = "_skeleton"
+CLEANED_SUFFIX = "_skeleton_cleaned"
+SKELETON_SUFFIXES = (SKELETON_SUFFIX, "_preprocessed")
+CLEANED_SUFFIXES = (CLEANED_SUFFIX,)
+FEATURE_SUFFIXES = (
+    "_branches",
+    "_branch_text",
+    "_branch_and_end_nodes",
+    "_summary",
+    "_radius",
+)
+
+
+@dataclass
+class DisplayOptions:
+    """Which feature layers to show; changing these never needs a re-run."""
+
+    branches: bool = True
+    branch_color_property: str = "tortuosity"
+    branch_text: bool = False
+    nodes: bool = False
+    summary: bool = True
+    radius: bool = False
+
+
+def _base_meta(
+    name: str, source: str, spacing: tuple[float, ...] | None
+) -> dict[str, object]:
+    """Name, scale and the plugin's metadata tag shared by every output layer."""
+    meta: dict[str, object] = {
+        "name": name,
+        "metadata": {OUTPUT_METADATA_KEY: True, "maskel_source": source},
+    }
+    if spacing is not None:
+        # Show the skeleton in physical units, on top of an input layer that
+        # has the same scale (Reviewer 1: the skeleton ignored the spacing).
+        meta["scale"] = tuple(float(s) for s in spacing)
+    return meta
+
+
+def skeleton_layers(
     base_name: str,
-    config: ExtractionConfig | None = None,
+    voxels: VoxelList,
+    preprocessed: np.ndarray | None = None,
+    suffix: str = SKELETON_SUFFIX,
 ) -> list["napari.types.LayerDataTuple"]:  # noqa: F821
-    """Build napari visualization layers from a maskel `AnalysisResult`.
+    """Layers of a stage-1 (``suffix=SKELETON_SUFFIX``) or stage-2 (``CLEANED_SUFFIX``) result.
+
+    The skeleton as labels, plus the preprocessed mask if given.
+    """
+    layers = []
+    if preprocessed is not None:
+        meta = _base_meta(f"{base_name}_preprocessed", base_name, voxels.spacing)
+        meta["opacity"] = 0.4
+        layers.append((preprocessed, meta, "labels"))
+    meta = _base_meta(f"{base_name}{suffix}", base_name, voxels.spacing)
+    layers.append((skeleton_labels(voxels), meta, "labels"))
+    return layers
+
+
+def feature_layers(
+    base_name: str,
+    voxels: VoxelList,
+    features: list[LabelFeatures],
+    display: DisplayOptions | None = None,
+) -> list["napari.types.LayerDataTuple"]:  # noqa: F821
+    """Layers of a stage-3 result, as chosen by *display*.
 
     Parameters
     ----------
-    result : AnalysisResult
-        Output of `maskel.pipeline.analyze_segmentation_mask`. May cover more
-        than one object (see `AnalysisResult`/`ObjectResult`); layers combine
-        all objects, tagged with ``object_id`` as a layer property.
     base_name : str
-        Base name for layer naming.
-    config : ExtractionConfig, optional
-        Configuration for what to extract. Defaults to all except fractal_dimension.
+        Name of the input; every layer is called ``<base_name>_<what>``.
+    voxels : VoxelList
+        The (cleaned) voxel list the features were measured on.
+    features : list[LabelFeatures]
+        One entry per label with a graph, as `maskel.features.analyze` yields
+        them. Graph coordinates are already global image coordinates.
+    display : DisplayOptions, optional
+        Which layers to build.
     """
-    if config is None:
-        config = ExtractionConfig()
-
+    display = display or DisplayOptions()
+    spacing = voxels.spacing
     layers = []
 
-    if config.branches:
-        branch_layer = _extract_branch_features_layer(
-            base_name,
-            result.objects,
-            result.skeleton.shape,
-            color_property=config.branch_color_property,
+    if display.branches:
+        branch_layer = _branch_layer(
+            base_name, features, voxels.shape, spacing, display.branch_color_property
         )
         if branch_layer is not None:
             layers.append(branch_layer)
+            if display.branch_text:
+                layers.append(_branch_text_layer(branch_layer, base_name, spacing))
 
-            if config.branch_text:
-                text_layer = _extract_branch_text_layer(branch_layer, base_name)
-                layers.append(text_layer)
-
-    if config.nodes:
-        node_layer = _extract_node_features_layer(base_name, result.node_records)
+    if display.nodes:
+        node_layer = _node_layer(base_name, features, spacing)
         if node_layer is not None:
             layers.append(node_layer)
 
-    if config.summary:
-        summary_layer = _extract_summary_features_layer(base_name, result.objects)
+    if display.summary:
+        summary_layer = _summary_layer(base_name, features, spacing)
         if summary_layer is not None:
             layers.append(summary_layer)
 
-    if result.radius_matrix is not None:
-        radius_layer = _extract_radius_layer(
-            result.radius_matrix, result.skeleton, base_name
-        )
-        if radius_layer is not None:
-            layers.append(radius_layer)
+    if display.radius and len(voxels.coords):
+        meta = _base_meta(f"{base_name}_radius", base_name, spacing)
+        meta.update({"colormap": "turbo", "blending": "additive", "opacity": 0.85})
+        layers.append((skeleton_radii(voxels), meta, "image"))
 
     return layers
 
 
-def _extract_radius_layer(
-    radius_matrix: np.ndarray,
-    skeleton: np.ndarray,
+def branch_edge_color(
+    properties: pd.DataFrame | dict | None, prop: str
+) -> dict[str, object]:
+    """Shapes keyword arguments colouring branches by *prop*, or a flat colour if it has no spread."""
+    values = None if properties is None else properties.get(prop)
+    if values is not None:
+        numeric = np.asarray(values, dtype=float)
+        finite = numeric[np.isfinite(numeric)]
+        if finite.size > 1 and float(np.min(finite)) < float(np.max(finite)):
+            return {
+                "edge_color": prop,
+                "edge_colormap": "turbo",
+                "edge_contrast_limits": (float(np.min(finite)), float(np.max(finite))),
+            }
+    return {"edge_color": "#30d5c8"}
+
+
+def _branch_layer(
     base_name: str,
-) -> "napari.types.LayerDataTuple | None":  # noqa: F821
-    """Create an image layer showing per-pixel mask radius on the skeleton."""
-    if not np.any(radius_matrix):
-        return None
-
-    display = np.where(skeleton > 0, radius_matrix, np.nan)
-    meta = {
-        "name": f"{base_name}_radius",
-        "colormap": "turbo",
-        "blending": "additive",
-        "opacity": 0.85,
-    }
-    return (display, meta, "image")
-
-
-def _extract_branch_features_layer(
-    base_name: str,
-    objects: list[ObjectResult],
+    features: list[LabelFeatures],
     image_shape: tuple[int, ...],
+    spacing: tuple[float, ...] | None,
     color_property: str = "tortuosity",
 ) -> "napari.types.LayerDataTuple | None":  # noqa: F821
-    """Build one combined branch-paths layer spanning all objects.
-
-    Parameters
-    ----------
-    base_name : str
-        Base name used for layer naming.
-    objects : list[ObjectResult]
-        Per-object results (from `AnalysisResult.objects`). Branch path
-        coordinates are offset into global image coordinates using each
-        object's own crop offset.
-    image_shape : tuple[int, ...]
-        Full image shape (e.g. `AnalysisResult.skeleton.shape`), used to
-        scale edge_width to the image's own size - see
-        `_proportional_edge_width`.
-    color_property : str
-        Branch property to use for edge coloring (including ``object_id``).
-        Must be a numeric column. Defaults to "tortuosity".
-
-    Returns
-    -------
-    LayerDataTuple or None
-        Napari shapes layer for branch paths, or None if no object has any
-        branches.
-    """
+    """One branch-paths layer spanning all labels, or None without branches."""
     frames = []
     path_data = []
-
-    for obj in objects:
-        if obj.graph is None or obj.branch_data is None or obj.branch_data.empty:
+    for result in features:
+        if result.branch_data is None or result.branch_data.empty:
             continue
-        branch_data = obj.branch_data.reset_index(drop=True).copy()
+        branch_data = result.branch_data.reset_index(drop=True).copy()
         branch_data["branch_id"] = np.arange(len(branch_data), dtype=np.int64)
-        branch_data["object_id"] = obj.object_id
-
-        offset = np.array(obj.offset, dtype=float)
+        branch_data["object_id"] = result.object_id
         for i in range(len(branch_data)):
-            path_data.append(obj.graph.path_coordinates(i) + offset)
-
+            path_data.append(np.asarray(result.graph.path_coordinates(i), dtype=float))
         frames.append(branch_data)
 
     if not frames:
         return None
 
     branch_data = pd.concat(frames, ignore_index=True)
-
-    meta = {
-        "name": f"{base_name}_branches",
-        "shape_type": "path",
-        "properties": branch_data,
-        "face_color": "transparent",
-        "edge_width": _proportional_edge_width(image_shape),
-        "opacity": 0.95,
-    }
-
-    values = branch_data.get(color_property)
-    if values is not None:
-        numeric = np.asarray(values, dtype=float)
-        finite = numeric[np.isfinite(numeric)]
-        if finite.size > 1 and float(np.min(finite)) < float(np.max(finite)):
-            vmin = float(np.min(finite))
-            vmax = float(np.max(finite))
-            meta["edge_color"] = color_property
-            meta["edge_colormap"] = "turbo"
-            meta["edge_contrast_limits"] = (vmin, vmax)
-            return (path_data, meta, "shapes")
-
-    meta["edge_color"] = "#30d5c8"
+    meta = _base_meta(f"{base_name}_branches", base_name, spacing)
+    meta.update(
+        {
+            "shape_type": "path",
+            "properties": branch_data,
+            "face_color": "transparent",
+            "edge_width": _proportional_edge_width(image_shape),
+            "opacity": 0.95,
+            **branch_edge_color(branch_data, color_property),
+        }
+    )
     return (path_data, meta, "shapes")
 
 
-def _extract_branch_text_layer(
+def _branch_text_layer(
     branch_layer: "napari.types.LayerDataTuple",  # noqa: F821
     base_name: str,
+    spacing: tuple[float, ...] | None,
 ) -> "napari.types.LayerDataTuple":  # noqa: F821
+    """Invisible points at each branch's centre, labelled with its id, length and tortuosity."""
     path_data = branch_layer[0]
     branch_data = branch_layer[1]["properties"]
-
-    label_points = []
-    for coords in path_data:
-        if len(coords) == 0:
-            label_points.append(np.zeros((coords.shape[1],), dtype=float))
-            continue
-        label_points.append(np.asarray(coords, dtype=float).mean(axis=0))
-
-    points = np.asarray(label_points, dtype=float)
-    meta = {
-        "name": f"{base_name}_branch_text",
-        "properties": branch_data,
-        "symbol": "disc",
-        "size": 1,
-        "face_color": "transparent",
-        "border_color": "transparent",
-        "opacity": 1.0,
-        "text": {
-            "string": "obj {object_id} | id {branch_id} | L={branch-distance:.1f} | T={tortuosity:.2f}",
-            "size": 9,
-            "color": "white",
-            "anchor": "center",
-        },
-    }
+    points = np.asarray(
+        [np.asarray(coords, dtype=float).mean(axis=0) for coords in path_data],
+        dtype=float,
+    )
+    meta = _base_meta(f"{base_name}_branch_text", base_name, spacing)
+    meta.update(
+        {
+            "properties": branch_data,
+            "symbol": "disc",
+            "size": 1,
+            "face_color": "transparent",
+            "border_color": "transparent",
+            "opacity": 1.0,
+            "text": {
+                "string": "obj {object_id} | id {branch_id} | L={branch-distance:.1f} | T={tortuosity:.2f}",
+                "size": 9,
+                "color": "white",
+                "anchor": "center",
+            },
+        }
+    )
     return (points, meta, "points")
 
 
-def _extract_summary_features_layer(
+def _summary_layer(
     base_name: str,
-    objects: list[ObjectResult],
+    features: list[LabelFeatures],
+    spacing: tuple[float, ...] | None,
 ) -> "napari.types.LayerDataTuple | None":  # noqa: F821
-    """Create a summary point layer, one point per object, at that object's
-    own skeleton-graph centroid (in global image coordinates).
-
-    Parameters
-    ----------
-    base_name : str
-        Base name for layer naming.
-    objects : list[ObjectResult]
-        Per-object results (from `AnalysisResult.objects`). An object with no
-        summary features (summary disabled) or no graph (fully empty
-        skeleton) contributes no point.
-    """
+    """One point per label, at its skeleton graph's centroid, carrying its summary features."""
     points = []
     rows = []
-    for obj in objects:
-        if not obj.summary_features or obj.graph is None:
+    for result in features:
+        if not result.summary:
             continue
-        center = obj.graph.coordinates.mean(axis=0) + np.array(obj.offset, dtype=float)
-        points.append(center)
-        rows.append(obj.summary_features)
-
+        points.append(np.asarray(result.graph.coordinates, dtype=float).mean(axis=0))
+        rows.append(result.summary)
     if not points:
         return None
 
-    meta_features = {k: [r.get(k) for r in rows] for k in rows[0]}
-    meta = {
-        "name": f"{base_name}_summary",
-        "properties": meta_features,
-        "symbol": "ring",
-        "size": 8,
-        **_POINT_SIZE_KWARGS,
-        "face_color": "transparent",
-        "border_color": "yellow",
-        "opacity": 0.9,
-        "text": {
-            "string": "object {object_id}",
-            "size": 10,
-            "color": "yellow",
-            "anchor": "upper_left",
-        },
-    }
+    keys = list(dict.fromkeys(k for row in rows for k in row))
+    meta = _base_meta(f"{base_name}_summary", base_name, spacing)
+    meta.update(
+        {
+            "properties": {k: [r.get(k) for r in rows] for k in keys},
+            "symbol": "ring",
+            "size": 8,
+            **_POINT_SIZE_KWARGS,
+            "face_color": "transparent",
+            "border_color": "yellow",
+            "opacity": 0.9,
+            "text": {
+                "string": "object {object_id}",
+                "size": 10,
+                "color": "yellow",
+                "anchor": "upper_left",
+            },
+        }
+    )
     return (np.asarray(points, dtype=float), meta, "points")
 
 
-def _extract_node_features_layer(
+def _node_layer(
     base_name: str,
-    node_records: list[dict[str, object]],
+    features: list[LabelFeatures],
+    spacing: tuple[float, ...] | None,
 ) -> "napari.types.LayerDataTuple | None":  # noqa: F821
-    """Create a points layer showing branch/end nodes (degree != 2), colored
-    by degree.
+    """Branch and end nodes (degree != 2) of every label, coloured by degree.
 
-    Pass-through nodes (degree == 2) are omitted from this layer - they
-    just mark where a branch bends, not a true topological feature, so
-    dropping them makes the layer read as a graph (endpoints and
-    junctions only) alongside the branches layer, rather than every single
-    skeleton-graph node. This is a display-only filter: the underlying
-    ``node_records``/node CSV export are unaffected and still include
-    every node, including pass-through ones.
-
-    Parameters
-    ----------
-    base_name : str
-        Base name for layer naming.
-    node_records : list[dict[str, object]]
-        Pre-computed node records (e.g. from `AnalysisResult.node_records`),
-        already in global image coordinates and tagged with ``object_id``.
+    Pass-through nodes (degree 2) only mark where a branch bends, so leaving
+    them out makes the layer read as a graph. The node file written on
+    export still has every node.
     """
-    filtered = [r for r in node_records if r.get("degree") != 2]
-    if not filtered:
+    coords, degree, label, radius = [], [], [], []
+    for result in features:
+        nodes = result.nodes
+        if nodes is None:
+            continue
+        keep = nodes["degree"] != 2
+        coords.append(nodes["coords"][keep])
+        degree.append(nodes["degree"][keep])
+        label.append(nodes["label"][keep])
+        radius.append(nodes["radius"][keep])
+    if not coords or not sum(len(c) for c in coords):
         return None
 
-    ndim = sum(1 for k in filtered[0] if k.startswith("coord_"))
-    points = np.array(
-        [tuple(r[f"coord_{d}"] for d in range(ndim)) for r in filtered], dtype=float
+    meta = _base_meta(f"{base_name}_branch_and_end_nodes", base_name, spacing)
+    meta.update(
+        {
+            "properties": {
+                "degree": np.concatenate(degree),
+                "object_id": np.concatenate(label),
+                "radius": np.concatenate(radius),
+            },
+            "symbol": "disc",
+            "size": 3,
+            **_POINT_SIZE_KWARGS,
+            "face_color": "degree",
+            "face_colormap": "viridis",
+            "opacity": 0.8,
+        }
     )
-
-    props = {
-        k: [r[k] for r in filtered] for k in filtered[0] if not k.startswith("coord_")
-    }
-
-    meta = {
-        "name": f"{base_name}_branch_and_end_nodes",
-        "properties": props,
-        "symbol": "disc",
-        "size": 3,
-        **_POINT_SIZE_KWARGS,
-        "face_color": "degree",
-        "face_colormap": "viridis",
-        "opacity": 0.8,
-    }
-    return (points, meta, "points")
+    return (np.concatenate(coords).astype(float), meta, "points")

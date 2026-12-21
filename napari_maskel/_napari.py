@@ -1,57 +1,98 @@
-"""Napari widget for mask analysis."""
+"""napari widget running maskel's three stages: skeletonize, clean up, measure.
+
+Each stage has its own section with its own input, chosen by layer name:
+stage 1 takes an input mask (a labels layer) and makes a skeleton layer,
+stage 2 takes such a skeleton and makes a cleaned skeleton layer, and stage
+3 measures a cleaned skeleton. A stage's Run button runs it and the stages
+after it, which follow along to the new results.
+
+Every run adds new layers, numbered napari-style (``cells_skeleton``,
+``cells_skeleton [1]``, ...), so the results of different settings can be
+compared side by side; with "Keep previous results" off a run replaces what
+was made from the same input instead. Each section's status line names its
+input, what that was made from, and how the newest output of the stage
+differs from the current settings. The live preview of cleanup settings
+updates one preview layer per input skeleton. Stages run in a worker thread
+with a progress bar.
+"""
 
 from __future__ import annotations
 
-import time
+import itertools
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-import numpy as np
-from magicgui import magicgui
-from magicgui.widgets import CheckBox, Container, Label, PushButton
-from maskel._io import save_analysis_outputs
-from maskel.pipeline import analyze_segmentation_mask
-from napari.layers import Layer, Shapes
-from napari.utils.notifications import show_error, show_info
-from qtpy.QtCore import Qt
-from qtpy.QtGui import QPixmap
-from qtpy.QtWidgets import QFileDialog, QLabel, QSizePolicy
-from superqt import QCollapsible
-
-from napari_maskel.napari_layers import extract_skeleton_layers, parse_spacing_input
-
-if TYPE_CHECKING:
-    # These imports are only used for annotations and are therefore
-    # guarded by TYPE_CHECKING to avoid runtime import-time coupling.
-    from napari.layers import Labels  # noqa: F401
-
+from magicgui.widgets import (
+    CheckBox,
+    ComboBox,
+    Container,
+    FloatSpinBox,
+    Label,
+    LineEdit,
+    PushButton,
+    SpinBox,
+)
 from maskel.config import (
     COLORABLE_BRANCH_PROPERTIES,
-    ExtractionConfig,
+    FeatureConfig,
     OutputConfig,
     PipelineConfig,
+    PostprocessingConfig,
+    PreprocessingConfig,
     load_pipeline_config,
     save_pipeline_config,
 )
+from maskel.io.tables import write_features
+from maskel.io.voxels import write_skeleton_mask, write_skeleton_radii, write_voxels
+from maskel.pipeline import POSTPROCESSED_SUFFIX, SKELETON_SUFFIX
+from napari.layers import Labels, Layer, Shapes
+from napari.utils.notifications import show_error, show_info
+from qtpy.QtCore import Qt, QTimer
+from qtpy.QtGui import QPixmap
+from qtpy.QtWidgets import QFileDialog, QLabel, QProgressBar, QSizePolicy
+from superqt import QCollapsible
+
+from napari_maskel import _stages
+from napari_maskel._stages import (
+    FEATURES,
+    POSTPROCESS,
+    SKELETONIZE,
+    STAGE_NAMES,
+    STAGES,
+    Mask,
+    Result,
+    settings_diff,
+    stage_settings,
+)
+from napari_maskel.napari_layers import (
+    CLEANED_SUFFIX,
+    CLEANED_SUFFIXES,
+    FEATURE_SUFFIXES,
+    OUTPUT_METADATA_KEY,
+    SKELETON_SUFFIXES,
+    DisplayOptions,
+    branch_edge_color,
+    feature_layers,
+    parse_spacing_input,
+    skeleton_layers,
+)
+from napari_maskel.napari_layers import SKELETON_SUFFIX as SKELETON_LAYER_SUFFIX
 
 _LOGO_PATH = Path(__file__).parent / "resources" / "logo.png"
 _LOGO_DISPLAY_HEIGHT = 108
 
 _BRAND_COLOR = "#CD53A1"
 # Overrides napari's own (blue-accented) theme qss for just this widget's
-# checkboxes and QCollapsible section headers. Set on the widget's own
-# native container rather than the QApplication, since a widget's own
-# stylesheet takes precedence over an ancestor-applied one for matching
-# selectors - so this only recolors maskel's controls, not napari's.
-# QCollapsible's header is a checkable QPushButton (see _make_collapsible);
-# its `:checked` state is "expanded", which is the default for every
-# section here, so in practice this covers what reads as the header color.
+# checkboxes, QCollapsible section headers and progress bar. Set on the
+# widget's own native container, so only maskel's controls are recolored.
 _BRAND_STYLESHEET = f"""
 QCheckBox::indicator:checked {{
     background-color: {_BRAND_COLOR};
     border: 1px solid {_BRAND_COLOR};
 }}
 QPushButton:checked {{
+    background-color: {_BRAND_COLOR};
+}}
+QProgressBar::chunk {{
     background-color: {_BRAND_COLOR};
 }}
 """
@@ -69,28 +110,51 @@ _RADIUS_REQUIRED_PROPS = {
     "surface_area",
 }
 
+# Delay after the last cleanup-setting change before the live preview runs
+_LIVE_DELAY_MS = 300
+
+
+# Layer metadata: which result a layer shows, and in which role
+_RESULT_KEY = "maskel_result"
+_ROLE_KEY = "maskel_role"
+_PREVIEW_OF_KEY = "maskel_preview_of"
+# Which part of a result a layer shows: its name suffix, e.g. "_branches"
+_KIND_KEY = "maskel_kind"
+_ROLES = ("skeleton", "cleaned", "features")
+
 
 class MaskAnalysisWidget(Container):
-    """Analysis configuration widget."""
+    """Staged analysis widget."""
 
     _CONFIG_FILTER = "JSON Files (*.json);;All Files (*)"
+    _VOXELS_FILTER = "maskel voxel lists (*_voxels.h5 *_voxels_post.h5);;HDF5 (*.h5)"
 
     def __init__(self, napari_viewer):
         super().__init__(scrollable=True)
         # napari's add_dock_widget always embeds `widget.native` verbatim,
         # but magicgui's own `.native` deliberately returns the *unwrapped*
-        # content widget when scrollable=True ("this is the widget that
-        # contains the layout, and not any parent widget ... used to enable
-        # scroll bars" - see magicgui's own docstring). Without this
-        # override, napari would silently discard the scroll-area wrapper
-        # and vertical scrolling would never actually take effect once
-        # docked. `.root_native_widget` is the wrapper; keep a handle to
-        # the real content widget (the one with the actual child layout)
-        # for our own use below, since our own `native` override shadows it.
+        # content widget when scrollable=True. `.root_native_widget` is the
+        # scroll-area wrapper; keep a handle to the real content widget (the
+        # one with the actual child layout) for our own use below, since our
+        # own `native` override shadows it.
         self._content_native = super().native
         self.viewer = napari_viewer
         self._output_dir: Path | None = None
+        self._results: dict[int, Result] = {}
+        self._masks: dict[str, Mask] = {}
+        self._ids = itertools.count(1)
+        self._run: dict = {}
+        self._worker = None
+        self._pending: tuple | None = None
+        self._run_failed = False
+        # Tests set this to False to run stages synchronously
+        self._use_threads = True
+        self._live_timer = QTimer()
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(_LIVE_DELAY_MS)
+        self._live_timer.timeout.connect(self._run_live_preview)
         self._setup_ui()
+        self._connect_viewer()
 
     @property
     def native(self):
@@ -100,13 +164,7 @@ class MaskAnalysisWidget(Container):
 
     @staticmethod
     def _build_logo_label() -> QLabel:
-        """A small, left-aligned banner showing the maskel logo.
-
-        Built as a raw ``QLabel`` inserted directly into the content
-        widget's layout (like the ``QCollapsible`` groups below), not
-        through ``Container.append()`` - see the note on that in this
-        file's module docstring area / CLAUDE.md.
-        """
+        """A small, left-aligned banner showing the maskel logo."""
         label = QLabel()
         pixmap = QPixmap(str(_LOGO_PATH))
         label.setPixmap(
@@ -115,826 +173,1196 @@ class MaskAnalysisWidget(Container):
         label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         return label
 
-    def _setup_ui(self):
-        # ---------- extraction parameters (magicgui) ----------
-        def _extraction_params(
-            image: "napari.layers.Labels",  # noqa: F821, UP037
-            spacing: str = "",
-            extract_branches: bool = False,
-            branch_color_property: str = "tortuosity",
-            extract_branch_text: bool = False,
-            extract_nodes: bool = False,
-            extract_summary: bool = True,
-            include_fractal: bool = False,
-            include_mask_radius: bool = False,
-            show_preprocessed: bool = False,
-            junction_cleanup: bool = False,
-            cleanup_threshold_factor: float = 2.5,
-            prune_spurs: bool = False,
-            min_spur_length: float = 10.0,
-            spur_iterations: int = 1,
-            fill_holes: bool = False,
-            closing_iterations: int = 0,
-            max_hole_size: int = 0,
-        ) -> None:
-            return None
+    # ------------------------------------------------------------------
+    # UI
+    # ------------------------------------------------------------------
 
-        extraction_gui = magicgui(
-            _extraction_params,
-            image={"label": "Input segmentation (labels layer)"},
-            spacing={
-                "annotation": str,
-                "value": "",
-                "label": "Spacing (comma-separated, e.g. 1.0,1.0)",
-            },
-            extract_branches={"annotation": bool, "value": False},
-            branch_color_property={
-                "annotation": str,
-                "value": "tortuosity",
-                "choices": COLORABLE_BRANCH_PROPERTIES,
-                "widget_type": "ComboBox",
-            },
-            extract_branch_text={"annotation": bool, "value": False},
-            extract_summary={"annotation": bool, "value": True},
-            include_fractal={
-                "annotation": bool,
-                "value": False,
-                "label": "Fractal dimension",
-            },
-            include_mask_radius={
-                "annotation": bool,
-                "value": False,
-                "label": "Radius features",
-            },
-            show_preprocessed={"annotation": bool, "value": False},
-            junction_cleanup={"annotation": bool, "value": False},
-            cleanup_threshold_factor={
-                "annotation": float,
-                "value": 2.5,
-                "widget_type": "FloatSpinBox",
-                "min": 1.0,
-                "max": 10.0,
-                "step": 0.1,
-            },
-            prune_spurs={"annotation": bool, "value": False},
-            min_spur_length={
-                "annotation": float,
-                "value": 10.0,
-                "widget_type": "FloatSpinBox",
-                "min": 0.0,
-                "max": 1000.0,
-                "step": 1.0,
-            },
-            spur_iterations={
-                "annotation": int,
-                "value": 1,
-                "widget_type": "SpinBox",
-                "min": 1,
-                "max": 100,
-                "step": 1,
-            },
-            fill_holes={"annotation": bool, "value": False},
-            closing_iterations={
-                "annotation": int,
-                "value": 0,
-                "widget_type": "SpinBox",
-                "min": 0,
-                "max": 10,
-                "step": 1,
-            },
-            max_hole_size={
-                "annotation": int,
-                "value": 0,
-                "widget_type": "SpinBox",
-                "min": 0,
-                "max": 100000,
-                "step": 100,
-            },
+    def _setup_ui(self) -> None:
+        self.stage_status_labels: dict[int, Label] = {}
+        self.stage_run_buttons: dict[int, PushButton] = {}
+
+        # ---------- stage 1: skeletonize ----------
+        self.mask_widget = ComboBox(
+            label="Input mask",
+            choices=self._mask_choices,
+            nullable=True,
+            tooltip="The labels layer to skeletonize. Each label is skeletonized "
+            "on its own, so touching objects stay apart.",
         )
-
-        # ---------- output parameters (magicgui) ----------
-        def _output_params(
-            write_skeleton_npy: bool = True,
-            write_skeleton_png: bool = False,
-            write_summary_csv: bool = True,
-            write_branch_csv: bool = False,
-            write_node_csv: bool = False,
-            write_radius: bool = False,
-            write_graphml: bool = False,
-            write_networkx_graph: bool = False,
-        ) -> None:
-            return None
-
-        output_gui = magicgui(_output_params)
-
-        self._extraction_gui = extraction_gui
-        self._output_gui = output_gui
-        self.image_widget = extraction_gui.image
-
-        # ============================================================
-        # Physical Spacing
-        # ============================================================
-        spacing_group = Container()
-
         self.image_shape_label = Label(value="")
         self._prepare_wrapping_label(self.image_shape_label)
-
-        def _update_image_shape_label(*args) -> None:
-            img = self.image_widget.value
-            self.image_shape_label.value = (
-                f"Image shape: {img.data.shape} (enter spacing in this axis order)"
-                if img is not None
-                else ""
-            )
-
-        self.image_widget.changed.connect(_update_image_shape_label)
-
-        self.spacing_widget = extraction_gui.spacing
-
+        self.spacing_widget = LineEdit(
+            label="Input mask spacing",
+            value="",
+            tooltip="Physical size of a pixel/voxel of the input mask per axis, "
+            "comma-separated (e.g. 1.0,0.5,0.5). Taken from the layer's scale; "
+            "the skeleton layers are shown with this scale.",
+        )
         self.spacing_warning = Label(value="")
         self._prepare_wrapping_label(self.spacing_warning)
         self.spacing_warning.visible = False
-
-        def _default_spacing_from_layer(*args) -> None:
-            """Napari layers always have a `.scale` of length ndim
-            (defaulting to all 1.0) - the natural default for this field,
-            since napari itself has no convenient numeric field to *set*
-            `.scale` (only an imprecise drag-based Transform tool, or the
-            console)."""
-            img = self.image_widget.value
-            if img is None:
-                return
-            scale = getattr(img, "scale", None)
-            if scale is None:
-                return
-            self.spacing_widget.value = ",".join(f"{s:g}" for s in scale)
-
-        def _update_spacing_warning(*args) -> None:
-            img = self.image_widget.value
-            if img is None:
-                self.spacing_warning.visible = False
-                return
-            _, error = parse_spacing_input(self.spacing_widget.value, img.data.ndim)
-            self.spacing_warning.value = f"⚠️ {error}" if error else ""
-            self.spacing_warning.visible = error is not None
-
-        self.image_widget.changed.connect(_default_spacing_from_layer)
-        self.image_widget.changed.connect(_update_spacing_warning)
-        self.spacing_widget.changed.connect(_update_spacing_warning)
-
-        def _sync_image_dependent_widgets(*args) -> None:
-            _update_image_shape_label()
-            _default_spacing_from_layer()
-            _update_spacing_warning()
-
-        self._sync_image_dependent_widgets = _sync_image_dependent_widgets
-
-        # `image_widget` may already have a layer auto-selected at this
-        # point (magicgui picks one during construction, before any of the
-        # above .changed connections existed to react to it) - run this
-        # once now so that layer's shape/default-spacing/warning aren't
-        # left stale just because no *change* event ever fired for it.
-        self._sync_image_dependent_widgets()
-
-        spacing_group.append(self.image_shape_label)
-        spacing_group.append(self.spacing_widget)
-        spacing_group.append(self.spacing_warning)
-
-        # ============================================================
-        # Extraction Layers
-        # ============================================================
-        extraction_group = Container()
-
-        self.extract_branches_widget = extraction_gui.extract_branches
-        self._set_checkbox_text(self.extract_branches_widget, "Extract branch features")
-
-        self.branch_color_widget = extraction_gui.branch_color_property
-        self.branch_color_widget.label = "Branch color by"
-        self.branch_color_widget.enabled = False
-
-        self.branch_color_warning = Label(value="⚠️ Requires Mask Radius")
-        self.branch_color_warning.visible = False
-
-        def _on_branches_toggle(enabled: bool | None = None) -> None:
-            self.branch_color_widget.enabled = self.extract_branches_widget.value
-
-        self.extract_branches_widget.changed.connect(_on_branches_toggle)
-        self.extract_branches_widget.changed.connect(self._reconcile_dependent_widgets)
-
-        def _update_branch_color_warning(*args) -> None:
-            needs_radius = self.branch_color_widget.value in _RADIUS_REQUIRED_PROPS
-            radius_off = not self.include_mask_radius_widget.value
-            self.branch_color_warning.visible = needs_radius and radius_off
-
-        self.branch_color_widget.changed.connect(_update_branch_color_warning)
-        self.branch_color_widget.changed.connect(self._recolor_branch_layers)
-
-        # connection to include_mask_radius_widget happens below
-        # after that widget is created
-
-        self.extract_branch_text_widget = extraction_gui.extract_branch_text
-        self._set_checkbox_text(self.extract_branch_text_widget, "Add branch labels")
-
-        self.extract_summary_widget = extraction_gui.extract_summary
-        self._set_checkbox_text(
-            self.extract_summary_widget, "Extract object-level features"
+        self.fill_holes_widget = CheckBox(
+            text="Fill holes in mask",
+            tooltip="Fill enclosed background regions of each object before thinning.",
         )
-        self.extract_summary_widget.changed.connect(self._reconcile_dependent_widgets)
-
-        self.extract_nodes_widget = extraction_gui.extract_nodes
-        self._set_checkbox_text(self.extract_nodes_widget, "Extract node features")
-        self.extract_nodes_widget.changed.connect(self._reconcile_dependent_widgets)
-
-        extraction_group.append(self.extract_branches_widget)
-        extraction_group.append(self.branch_color_widget)
-        extraction_group.append(self.branch_color_warning)
-        extraction_group.append(self.extract_branch_text_widget)
-        extraction_group.append(self.extract_summary_widget)
-        extraction_group.append(self.extract_nodes_widget)
-
-        # ============================================================
-        # Cleanup
-        # ============================================================
-        cleanup_group = Container()
-
-        self.fill_holes_widget = extraction_gui.fill_holes
-        self._set_checkbox_text(self.fill_holes_widget, "Fill holes in mask")
-
-        self.max_hole_size_widget = extraction_gui.max_hole_size
-        self.max_hole_size_widget.label = "Max hole size (pixels)"
-        self.max_hole_size_widget.enabled = False
-
-        def _on_fill_holes_toggle(enabled: bool | None = None) -> None:
-            self.max_hole_size_widget.enabled = self.fill_holes_widget.value
-
-        self.fill_holes_widget.changed.connect(_on_fill_holes_toggle)
-        self.fill_holes_widget.changed.connect(self._reconcile_dependent_widgets)
-
-        self.closing_iterations_widget = extraction_gui.closing_iterations
-        self.closing_iterations_widget.label = "Closing iterations"
-        self.closing_iterations_widget.changed.connect(
-            self._reconcile_dependent_widgets
+        self.max_hole_size_widget = SpinBox(
+            label="Max hole size (pixels)",
+            min=0,
+            max=10_000_000,
+            step=100,
+            enabled=False,
+            tooltip="Only fill holes up to this many pixels/voxels (0 = any size).",
+        )
+        self.opening_radius_widget = SpinBox(
+            label="Opening radius",
+            min=0,
+            max=20,
+            tooltip="Remove thin protrusions and noise with a ball of this radius (0 = off).",
+        )
+        self.closing_radius_widget = SpinBox(
+            label="Closing radius",
+            min=0,
+            max=20,
+            tooltip="Close small gaps with a ball of this radius (0 = off).",
+        )
+        self.show_preprocessed_widget = CheckBox(
+            text="Show preprocessed mask",
+            enabled=False,
+            tooltip="Add the mask as it is after preprocessing, i.e. what gets thinned.",
+        )
+        stage1_group = self._stage_group(
+            SKELETONIZE,
+            [
+                self.mask_widget,
+                self.image_shape_label,
+                self.spacing_widget,
+                self.spacing_warning,
+                self.fill_holes_widget,
+                self.max_hole_size_widget,
+                self.opening_radius_widget,
+                self.closing_radius_widget,
+                self.show_preprocessed_widget,
+            ],
         )
 
-        self.show_preprocessed_widget = extraction_gui.show_preprocessed
-        self._set_checkbox_text(self.show_preprocessed_widget, "Show preprocessed mask")
-
-        self.junction_cleanup_widget = extraction_gui.junction_cleanup
-        self._set_checkbox_text(
-            self.junction_cleanup_widget, "Skeleton junction cleanup"
+        # ---------- stage 2: cleanup ----------
+        self.skeleton_widget = ComboBox(
+            label="Input skeleton",
+            choices=self._skeleton_choices,
+            nullable=True,
+            tooltip="A skeleton made by stage 1 or loaded from a *_voxels.h5 file.",
+        )
+        self.load_skeleton_btn = PushButton(text="Load saved skeleton...")
+        self.load_skeleton_btn.tooltip = (
+            "Open a *_voxels.h5 (continue at cleanup) or *_voxels_post.h5 "
+            "(continue at measurements) written by maskel or this plugin."
+        )
+        self.junction_cleanup_widget = CheckBox(
+            text="Skeleton junction cleanup",
+            tooltip="Collapse small triangle/diamond artifacts at branch points "
+            "into a single junction voxel.",
+        )
+        self.cleanup_threshold_widget = FloatSpinBox(
+            label="Cleanup threshold factor",
+            value=2.5,
+            min=1.0,
+            max=10.0,
+            step=0.1,
+            enabled=False,
+            tooltip="How large a junction cycle may be, relative to the local "
+            "radius, and still be collapsed.",
+        )
+        self.prune_spurs_widget = CheckBox(
+            text="Prune skeleton spurs",
+            tooltip="Remove short end branches, which are often thinning artifacts.",
+        )
+        self.min_spur_length_widget = FloatSpinBox(
+            label="Min spur length",
+            value=10.0,
+            min=0.0,
+            max=100_000.0,
+            step=1.0,
+            enabled=False,
+            tooltip="End branches shorter than this (in spacing units) are removed.",
+        )
+        self.spur_iterations_widget = SpinBox(
+            label="Spur iterations",
+            value=1,
+            min=1,
+            max=100,
+            enabled=False,
+            tooltip="Pruning can turn a junction into a new short end branch; "
+            "repeat it this many times.",
+        )
+        self.live_preview_widget = CheckBox(
+            text="Live preview",
+            value=True,
+            tooltip="Re-run cleanup of the input skeleton whenever a cleanup "
+            "setting changes, into one preview layer. Run cleanup to keep it.",
+        )
+        stage2_group = self._stage_group(
+            POSTPROCESS,
+            [
+                self.skeleton_widget,
+                self.load_skeleton_btn,
+                self.junction_cleanup_widget,
+                self.cleanup_threshold_widget,
+                self.prune_spurs_widget,
+                self.min_spur_length_widget,
+                self.spur_iterations_widget,
+                self.live_preview_widget,
+            ],
         )
 
-        self.cleanup_threshold_widget = extraction_gui.cleanup_threshold_factor
-        self.cleanup_threshold_widget.label = "Cleanup threshold factor"
-        self.cleanup_threshold_widget.enabled = False
-
-        def _on_junction_cleanup_toggle(enabled: bool | None = None) -> None:
-            self.cleanup_threshold_widget.enabled = self.junction_cleanup_widget.value
-
-        self.junction_cleanup_widget.changed.connect(_on_junction_cleanup_toggle)
-
-        self.prune_spurs_widget = extraction_gui.prune_spurs
-        self._set_checkbox_text(self.prune_spurs_widget, "Prune skeleton spurs")
-
-        self.min_spur_length_widget = extraction_gui.min_spur_length
-        self.min_spur_length_widget.label = "Min spur length"
-        self.min_spur_length_widget.enabled = False
-
-        self.spur_iterations_widget = extraction_gui.spur_iterations
-        self.spur_iterations_widget.label = "Spur iterations"
-        self.spur_iterations_widget.enabled = False
-
-        def _on_prune_spurs_toggle(enabled: bool | None = None) -> None:
-            self.min_spur_length_widget.enabled = self.prune_spurs_widget.value
-            self.spur_iterations_widget.enabled = self.prune_spurs_widget.value
-
-        self.prune_spurs_widget.changed.connect(_on_prune_spurs_toggle)
-
-        cleanup_group.append(self.fill_holes_widget)
-        cleanup_group.append(self.max_hole_size_widget)
-        cleanup_group.append(self.closing_iterations_widget)
-        cleanup_group.append(self.show_preprocessed_widget)
-        cleanup_group.append(self.junction_cleanup_widget)
-        cleanup_group.append(self.cleanup_threshold_widget)
-        cleanup_group.append(self.prune_spurs_widget)
-        cleanup_group.append(self.min_spur_length_widget)
-        cleanup_group.append(self.spur_iterations_widget)
-
-        # ============================================================
-        # Advanced Features
-        # ============================================================
-        advanced_group = Container()
-
-        self.include_fractal_widget = extraction_gui.include_fractal
-
+        # ---------- stage 3: measurements ----------
+        self.cleaned_widget = ComboBox(
+            label="Input cleaned skeleton",
+            choices=self._cleaned_choices,
+            nullable=True,
+            tooltip="A cleaned skeleton made by stage 2 or loaded from a "
+            "*_voxels_post.h5 file. Display and Export below refer to it too.",
+        )
+        self.include_fractal_widget = CheckBox(
+            text="Fractal dimension",
+            tooltip="Box-counting fractal dimension per object (isotropic spacing only).",
+        )
         self.fractal_anisotropic_warning = Label(
             value="⚠️ Fractal dimension is invalid for anisotropic spacing "
             "and will be forced to 0.0"
         )
         self._prepare_wrapping_label(self.fractal_anisotropic_warning)
         self.fractal_anisotropic_warning.visible = False
-
-        def _update_fractal_anisotropic_warning(*args) -> None:
-            spacing = self._get_current_spacing()
-            is_anisotropic = spacing is not None and not all(
-                s == spacing[0] for s in spacing
-            )
-            self.fractal_anisotropic_warning.visible = (
-                self.include_fractal_widget.value and is_anisotropic
-            )
-
-        self.include_fractal_widget.changed.connect(_update_fractal_anisotropic_warning)
-        self.spacing_widget.changed.connect(_update_fractal_anisotropic_warning)
-        _update_fractal_anisotropic_warning()
-
-        advanced_group.append(self.include_fractal_widget)
-        advanced_group.append(self.fractal_anisotropic_warning)
-
-        self.include_mask_radius_widget = extraction_gui.include_mask_radius
-
-        self.include_mask_radius_widget.changed.connect(_update_branch_color_warning)
-        self.include_mask_radius_widget.changed.connect(
-            self._reconcile_dependent_widgets
+        self.include_mask_radius_widget = CheckBox(
+            text="Radius features",
+            tooltip="Radius/diameter statistics, branch volume and surface area "
+            "from the distance transform.",
+        )
+        stage3_group = self._stage_group(
+            FEATURES,
+            [
+                self.cleaned_widget,
+                self.include_fractal_widget,
+                self.fractal_anisotropic_warning,
+                self.include_mask_radius_widget,
+            ],
         )
 
-        advanced_group.append(self.include_mask_radius_widget)
-
-        # ============================================================
-        # Output Settings (CLI file export options)
-        # ============================================================
-        output_group = Container()
-
-        self.write_skeleton_npy_widget = output_gui.write_skeleton_npy
-        self._set_checkbox_text(self.write_skeleton_npy_widget, "Write skeleton (.npy)")
-
-        self.write_skeleton_png_widget = output_gui.write_skeleton_png
-        self._set_checkbox_text(self.write_skeleton_png_widget, "Write skeleton (.png)")
-
-        self.write_skeleton_png_warning = Label(
-            value="⚠️ 3D image selected: PNG export will be skipped"
+        # ---------- display (no re-run needed) ----------
+        self.show_branches_widget = CheckBox(text="Show branches", value=True)
+        self.branch_color_widget = ComboBox(
+            label="Branch color by",
+            choices=COLORABLE_BRANCH_PROPERTIES,
+            value="tortuosity",
         )
-        self.write_skeleton_png_warning.visible = False
-
-        def _update_skeleton_png_warning(*args) -> None:
-            img = self.image_widget.value
-            is_3d = img is not None and img.data.ndim == 3
-            self.write_skeleton_png_warning.visible = (
-                self.write_skeleton_png_widget.value and is_3d
-            )
-
-        self.write_skeleton_png_widget.changed.connect(_update_skeleton_png_warning)
-        self.image_widget.changed.connect(_update_skeleton_png_warning)
-
-        self.write_summary_csv_widget = output_gui.write_summary_csv
-        self._set_checkbox_text(self.write_summary_csv_widget, "Write summary csv")
-
-        self.write_radius_widget = output_gui.write_radius
-        self._set_checkbox_text(self.write_radius_widget, "Write radius matrix (.npy)")
-
-        self.write_branch_csv_widget = output_gui.write_branch_csv
-        self._set_checkbox_text(self.write_branch_csv_widget, "Write branch csv")
-
-        self.write_node_csv_widget = output_gui.write_node_csv
-        self._set_checkbox_text(self.write_node_csv_widget, "Write node csv")
-
-        self.write_graphml_widget = output_gui.write_graphml
-        self._set_checkbox_text(self.write_graphml_widget, "Write graph (.graphml)")
-
-        self.write_networkx_graph_widget = output_gui.write_networkx_graph
-        self._set_checkbox_text(
-            self.write_networkx_graph_widget, "Write networkx graph (.pkl)"
+        self.branch_color_warning = Label(value="⚠️ Requires radius features")
+        self.branch_color_warning.visible = False
+        self.extract_branch_text_widget = CheckBox(text="Add branch labels")
+        self.show_nodes_widget = CheckBox(
+            text="Show branch and end nodes",
+            tooltip="Points at junctions and end points, coloured by degree.",
+        )
+        self.show_summary_widget = CheckBox(
+            text="Show object summaries",
+            value=True,
+            tooltip="One point per object carrying its object-level features.",
+        )
+        self.show_radius_widget = CheckBox(
+            text="Show radius on skeleton",
+            enabled=False,
+            tooltip="Needs radius features.",
+        )
+        display_group = Container(
+            widgets=[
+                self.show_branches_widget,
+                self.branch_color_widget,
+                self.branch_color_warning,
+                self.extract_branch_text_widget,
+                self.show_nodes_widget,
+                self.show_summary_widget,
+                self.show_radius_widget,
+            ]
         )
 
+        # ---------- export ----------
+        self.write_summary_csv_widget = CheckBox(text="Summary csv", value=True)
+        self.write_branch_csv_widget = CheckBox(text="Branch csv")
+        self.write_node_h5_widget = CheckBox(text="Nodes (.h5)")
+        self.write_skeleton_masks_widget = CheckBox(text="Skeleton masks (.h5)")
+        self.write_skeleton_radii_widget = CheckBox(text="Skeleton radii (.h5)")
+        self.write_graphml_widget = CheckBox(text="Graph (.graphml)")
+        self.write_networkx_graph_widget = CheckBox(text="networkx graph (.pkl)")
         self._write_option_widgets = (
-            self.write_skeleton_npy_widget,
-            self.write_skeleton_png_widget,
             self.write_summary_csv_widget,
             self.write_branch_csv_widget,
-            self.write_node_csv_widget,
-            self.write_radius_widget,
+            self.write_node_h5_widget,
+            self.write_skeleton_masks_widget,
+            self.write_skeleton_radii_widget,
             self.write_graphml_widget,
             self.write_networkx_graph_widget,
         )
-
         self.select_outdir_btn = PushButton(text="Select output directory...")
-        self.select_outdir_btn.clicked.connect(self._on_select_output_dir)
-
         self.output_dir_warning = Label(value="⚠️ Please select output directory")
         self.output_dir_warning.visible = False
+        self.export_btn = PushButton(text="Write results")
+        self.export_btn.tooltip = (
+            "Write the voxel lists (always) and the selected tables of the input "
+            "cleaned skeleton chosen under Measurements."
+        )
+        export_group = Container(
+            widgets=[
+                *self._write_option_widgets,
+                self.select_outdir_btn,
+                self.output_dir_warning,
+                self.export_btn,
+            ]
+        )
 
-        for w in self._write_option_widgets:
-            w.changed.connect(self._update_output_dir_controls)
-        self._update_output_dir_controls()
-        self._reconcile_dependent_widgets()
-
-        output_group.append(self.write_skeleton_npy_widget)
-        output_group.append(self.write_skeleton_png_widget)
-        output_group.append(self.write_skeleton_png_warning)
-        output_group.append(self.write_summary_csv_widget)
-        output_group.append(self.write_branch_csv_widget)
-        output_group.append(self.write_node_csv_widget)
-        output_group.append(self.write_radius_widget)
-        output_group.append(self.write_graphml_widget)
-        output_group.append(self.write_networkx_graph_widget)
-        output_group.append(self.select_outdir_btn)
-        output_group.append(self.output_dir_warning)
-
-        # ============================================================
-        # Configuration Management
-        # ============================================================
-        config_group = Container()
-
+        # ---------- recipe ----------
         self.load_btn = PushButton(text="Load recipe")
-        self.load_btn.clicked.connect(self._on_load_config)
-
         self.save_btn = PushButton(text="Save recipe")
-        self.save_btn.clicked.connect(self._on_save_config)
+        config_group = Container(widgets=[self.load_btn, self.save_btn])
 
-        config_group.append(self.load_btn)
-        config_group.append(self.save_btn)
+        # ---------- run all + progress ----------
+        self.run_all_btn = PushButton(text="Run all stages")
+        self.run_all_btn.tooltip = "Skeletonize, clean up and measure the input mask."
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("")
+        self.progress_bar.setValue(0)
+        self.keep_previous_widget = CheckBox(
+            text="Keep previous results",
+            value=True,
+            tooltip="On: every run adds new, numbered layers, so results of "
+            "different settings can be compared. Off: a run replaces the layers "
+            "made before from the same input.",
+        )
+        self.progress_label = Label(value="")
+        self._prepare_wrapping_label(self.progress_label)
 
-        # ============================================================
-        # Analyze Button
-        # ============================================================
-        self.analyze_btn = PushButton(text="Analyze mask")
-        self.analyze_btn.clicked.connect(self._on_analyze)
+        self._wire_signals()
 
-        # ============================================================
-        # Assemble widget
-        # ============================================================
+        # ---------- assemble ----------
         # self.append() inserts at a position computed from magicgui's own
         # internal widget count, and QCollapsible is a raw Qt widget outside
-        # that bookkeeping - mixing the two desyncs the count and silently
-        # reorders every later self.append() call. self.image_widget is the
-        # sole exception: it's the very first widget added, so self.append()
-        # here is safe (there's nothing before it to desync against) and it
-        # preserves the "Input segmentation (labels layer)" label, which
-        # self.append() renders by wrapping non-button widgets in an
-        # internal _LabeledWidget - something a raw .native insert would
-        # silently drop. Everything after it (each group, wrapped in its own
-        # collapsible and expanded by default, plus the final Analyze
-        # button) goes straight into the content widget's real Qt layout.
-        self.append(self.image_widget)
+        # that bookkeeping - mixing the two desyncs the count. So every
+        # group goes straight into the content widget's real Qt layout.
         content_layout = self._content_native.layout()
-        # Inserted after the append() above (not before) - see the comment
-        # on desync risk just above: a raw insert done *before* self.append()
-        # would still be pushed down to index 1 by append()'s own position
-        # bookkeeping, which is unaware of it.
-        content_layout.insertWidget(0, self._build_logo_label())
-
-        self._spacing_collapsible = self._make_collapsible(
-            spacing_group, "Physical spacing"
-        )
-        self._extraction_collapsible = self._make_collapsible(
-            extraction_group, "Extraction layers"
-        )
-        self._cleanup_collapsible = self._make_collapsible(cleanup_group, "Cleanup")
-        self._advanced_collapsible = self._make_collapsible(
-            advanced_group, "Advanced features"
-        )
-        self._output_collapsible = self._make_collapsible(
-            output_group, "Output settings"
-        )
-        self._config_collapsible = self._make_collapsible(config_group, "Recipe")
-
-        for collapsible in (
-            self._spacing_collapsible,
-            self._extraction_collapsible,
-            self._cleanup_collapsible,
-            self._advanced_collapsible,
-            self._output_collapsible,
-            self._config_collapsible,
+        content_layout.addWidget(self._build_logo_label())
+        self._collapsibles = {}
+        for key, group, title in (
+            ("stage0", stage1_group, f"1 · {STAGE_NAMES[SKELETONIZE]}"),
+            ("stage1", stage2_group, f"2 · {STAGE_NAMES[POSTPROCESS]}"),
+            ("stage2", stage3_group, f"3 · {STAGE_NAMES[FEATURES]}"),
+            ("display", display_group, "Display"),
+            ("export", export_group, "Export"),
+            ("recipe", config_group, "Recipe"),
         ):
-            content_layout.addWidget(collapsible)
-
-        content_layout.addWidget(self.analyze_btn.native)
-
+            self._collapsibles[key] = self._make_collapsible(group, title)
+            content_layout.addWidget(self._collapsibles[key])
+        content_layout.addWidget(self.keep_previous_widget.native)
+        content_layout.addWidget(self.run_all_btn.native)
+        content_layout.addWidget(self.progress_bar)
+        content_layout.addWidget(self.progress_label.native)
         self._content_native.setStyleSheet(_BRAND_STYLESHEET)
+
+        self._on_mask_changed()
+        self._update_enabled_states()
+        self._update_output_dir_controls()
+
+    def _stage_group(self, stage: int, widgets: list) -> Container:
+        """A stage's input and settings, followed by its status line and Run button."""
+        status = Label(value="")
+        self._prepare_wrapping_label(status)
+        button = PushButton(text=f"Run from {STAGE_NAMES[stage].lower()}")
+        button.tooltip = (
+            f"Run {STAGE_NAMES[stage].lower()} on this section's input, then "
+            "the stages after it."
+        )
+        button.clicked.connect(lambda *_: self._on_run(stage))
+        self.stage_status_labels[stage] = status
+        self.stage_run_buttons[stage] = button
+        return Container(widgets=[*widgets, status, button])
+
+    def _wire_signals(self) -> None:
+        self.mask_widget.changed.connect(self._on_mask_changed)
+        self.skeleton_widget.changed.connect(self._refresh_status)
+        self.cleaned_widget.changed.connect(self._refresh_status)
+        self.cleaned_widget.changed.connect(self._update_enabled_states)
+        self.spacing_widget.changed.connect(self._update_spacing_warning)
+        self.load_skeleton_btn.clicked.connect(self._on_load_skeleton)
+
+        settings = [
+            self.spacing_widget,
+            self.fill_holes_widget,
+            self.max_hole_size_widget,
+            self.opening_radius_widget,
+            self.closing_radius_widget,
+            self.junction_cleanup_widget,
+            self.cleanup_threshold_widget,
+            self.prune_spurs_widget,
+            self.min_spur_length_widget,
+            self.spur_iterations_widget,
+            self.include_fractal_widget,
+            self.include_mask_radius_widget,
+        ]
+        for widget in settings:
+            widget.changed.connect(self._update_enabled_states)
+            widget.changed.connect(self._refresh_status)
+
+        for widget in (
+            self.junction_cleanup_widget,
+            self.cleanup_threshold_widget,
+            self.prune_spurs_widget,
+            self.min_spur_length_widget,
+            self.spur_iterations_widget,
+        ):
+            widget.changed.connect(self._schedule_live_preview)
+
+        self.show_preprocessed_widget.changed.connect(self._render_mask_skeleton)
+        for widget in (
+            self.show_branches_widget,
+            self.extract_branch_text_widget,
+            self.show_nodes_widget,
+            self.show_summary_widget,
+            self.show_radius_widget,
+        ):
+            widget.changed.connect(self._update_enabled_states)
+            widget.changed.connect(self._render_selected_features)
+        self.branch_color_widget.changed.connect(self._update_enabled_states)
+        self.branch_color_widget.changed.connect(self._recolor_branch_layers)
+
+        for widget in self._write_option_widgets:
+            widget.changed.connect(self._update_output_dir_controls)
+        self.select_outdir_btn.clicked.connect(self._on_select_output_dir)
+        self.export_btn.clicked.connect(self._on_export)
+        self.load_btn.clicked.connect(self._on_load_config)
+        self.save_btn.clicked.connect(self._on_save_config)
+        self.run_all_btn.clicked.connect(lambda *_: self._on_run(SKELETONIZE))
+
+    def _connect_viewer(self) -> None:
+        """Keep the input mask list in sync with the viewer's labels layers."""
+        events = getattr(getattr(self.viewer, "layers", None), "events", None)
+        if events is None:
+            return
+        for name in ("inserted", "removed", "renamed"):
+            emitter = getattr(events, name, None)
+            if emitter is not None:
+                try:
+                    emitter.connect(self._reset_input_choices)
+                except (TypeError, AttributeError):
+                    pass
 
     @staticmethod
     def _make_collapsible(group: Container, title: str) -> QCollapsible:
-        """Wrap a magicgui ``Container`` in a ``QCollapsible``, expanded by default.
-
-        The group's own reactive wiring (``.enabled``/``.value`` toggling on its
-        child widgets) is untouched - it operates on the widgets directly and
-        doesn't depend on where the group ends up in the Qt widget tree.
-        """
+        """Wrap a magicgui ``Container`` in a ``QCollapsible``, expanded by default."""
         collapsible = QCollapsible(title=title)
         collapsible.addWidget(group.native)
         collapsible.expand(animate=False)
         return collapsible
 
     @staticmethod
-    def _set_checkbox_text(widget: CheckBox, text: str) -> None:
-        """Set a magicgui ``CheckBox``'s displayed text.
-
-        Unlike most widget types - which pair with a separate ``QLabel``
-        reflecting ``.label``, rendered by the parent ``Container`` - a
-        ``CheckBox`` shows its own caption directly on the native Qt
-        control, set once at construction from either an explicit
-        ``"label"`` option or (absent one) the parameter name. Setting
-        ``.label`` afterward, the pattern used everywhere else in this
-        file, updates that Python-level attribute but never touches what's
-        actually drawn on screen - the checkbox keeps showing its original
-        auto-derived text (e.g. "junction cleanup" instead of "Skeleton
-        junction cleanup") regardless. ``.text`` is the separate attribute
-        that actually is wired to the native control; ``.label`` is set
-        too since magicgui uses it internally (e.g. to align label widths
-        across a container), so the two shouldn't be left inconsistent.
-        """
-        widget.label = text
-        widget.text = text
-
-    @staticmethod
     def _prepare_wrapping_label(label: Label) -> None:
         """Let a magicgui ``Label`` wrap and shrink instead of growing its
-        parent to fit a long one-line message.
-
-        magicgui's ``Label`` backend hard-codes
-        ``QSizePolicy.Fixed`` on both axes at construction time - the
-        label is always sized to its own unconstrained ``sizeHint()``,
-        never shrunk by the layout, regardless of ``setWordWrap()``. For a
-        label fed from an f-string with unbounded content (an image shape
-        tuple, a validation error), that fixed sizeHint is a full one-line
-        width, which silently grows the whole widget past the dock panel's
-        width rather than wrapping - the overflow just gets clipped
-        off-screen. Overriding the horizontal policy to ``Ignored`` tells
-        the layout to disregard that sizeHint entirely and give the label
-        whatever width the container actually has, which combined with
-        word wrap makes it wrap within that width instead. Left-aligned
-        explicitly since the now-wider-than-its-text box would otherwise
-        leave the default alignment ambiguous to a reader of this code.
-        """
+        parent to fit a long one-line message (magicgui hard-codes a Fixed
+        size policy on labels)."""
         native = label.native
         native.setWordWrap(True)
         native.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         native.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
     # ------------------------------------------------------------------
-    # Config get / set (full PipelineConfig)
+    # Inputs and results
+    # ------------------------------------------------------------------
+
+    def _all_layers(self) -> list:
+        layers = getattr(self.viewer, "layers", None)
+        if layers is None:
+            return []
+        try:
+            return list(layers)
+        except TypeError:
+            return []
+
+    def _input_layers(self) -> list:
+        """The viewer's labels layers that are masks, i.e. not made by this plugin."""
+        return [
+            layer
+            for layer in self._all_layers()
+            if isinstance(layer, Labels)
+            and not layer.metadata.get(OUTPUT_METADATA_KEY, False)
+        ]
+
+    def _result_layers(self, stage: int) -> list:
+        """The layers showing a result of *stage* (the skeleton or cleaned skeleton itself)."""
+        return [
+            layer
+            for layer in self._all_layers()
+            if layer.metadata.get(_ROLE_KEY) == _ROLES[stage]
+            and layer.metadata.get(_RESULT_KEY) in self._results
+        ]
+
+    def _mask_choices(self, *_) -> list[str]:
+        return [layer.name for layer in self._input_layers()]
+
+    def _skeleton_choices(self, *_) -> list[tuple[str, int]]:
+        return [(l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(SKELETONIZE)]
+
+    def _cleaned_choices(self, *_) -> list[tuple[str, int]]:
+        return [(l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(POSTPROCESS)]
+
+    def _stage_input_widget(self, stage: int) -> ComboBox:
+        return (self.mask_widget, self.skeleton_widget, self.cleaned_widget)[stage]
+
+    def _reset_input_choices(self, *_) -> None:
+        for stage in STAGES:
+            self._stage_input_widget(stage).reset_choices()
+        self._refresh_status()
+
+    def _input_layer(self, name: str | None):
+        for layer in self._input_layers():
+            if layer.name == name:
+                return layer
+        return None
+
+    def _current_mask(self) -> Mask | None:
+        """The selected input mask, as the same `Mask` while its layer keeps its data."""
+        name = self.mask_widget.value
+        layer = self._input_layer(name)
+        if layer is None:
+            return None
+        mask = self._masks.get(name)
+        if mask is None or mask.image is not layer.data:
+            mask = Mask(name, layer.data)
+            self._masks[name] = mask
+        return mask
+
+    def _stage_source(self, stage: int) -> Mask | Result | None:
+        """What *stage* runs on: the selected mask, skeleton or cleaned skeleton."""
+        if stage == SKELETONIZE:
+            return self._current_mask()
+        key = self._stage_input_widget(stage).value
+        return self._results.get(key) if key is not None else None
+
+    def _select(self, stage: int, result: Result) -> None:
+        """Make *result* the input of *stage*."""
+        widget = self._stage_input_widget(stage)
+        widget.reset_choices()
+        key = result.meta.get("id")
+        if key in [value for value in widget.choices if value is not None]:
+            widget.value = key
+
+    def _latest_from(self, source, stage: int) -> Result | None:
+        """The newest kept result of *stage* that was made from *source*."""
+        return next(
+            (
+                r
+                for r in reversed(self._results.values())
+                if r.stage == stage and r.parent is source and not r.meta.get("replaced")
+            ),
+            None,
+        )
+
+    def _name_of(self, thing) -> str:
+        """The current layer name of a mask or result (layers can be renamed)."""
+        if isinstance(thing, Mask):
+            return thing.name
+        if thing.stage == FEATURES:
+            return f"measurements {thing.meta.get('name', '')}".strip()
+        for layer in self._result_layers(thing.stage):
+            if layer.metadata.get(_RESULT_KEY) == thing.meta.get("id"):
+                return layer.name
+        return thing.meta.get("name", "?")
+
+    def _on_mask_changed(self, *_) -> None:
+        layer = self._input_layer(self.mask_widget.value)
+        if layer is not None:
+            self.image_shape_label.value = (
+                f"Shape: {layer.data.shape} (enter the spacing in this axis order)"
+            )
+            scale = getattr(layer, "scale", None)
+            if scale is not None:
+                self.spacing_widget.value = ",".join(f"{s:g}" for s in scale)
+        else:
+            self.image_shape_label.value = ""
+        self._update_spacing_warning()
+        self._update_enabled_states()
+        self._refresh_status()
+
+    def _mask_ndim(self) -> int | None:
+        layer = self._input_layer(self.mask_widget.value)
+        return None if layer is None else layer.data.ndim
+
+    def _update_spacing_warning(self, *_) -> None:
+        ndim = self._mask_ndim()
+        if ndim is None:
+            self.spacing_warning.visible = False
+            return
+        _, error = parse_spacing_input(self.spacing_widget.value, ndim)
+        self.spacing_warning.value = f"⚠️ {error}" if error else ""
+        self.spacing_warning.visible = error is not None
+
+    # ------------------------------------------------------------------
+    # Config get / set
     # ------------------------------------------------------------------
 
     def _get_current_spacing(self) -> tuple[float, ...] | None:
-        """Re-parse the spacing field against the currently selected image's
-        dimensionality at read time, rather than trusting cached state -
-        falls back to ``None`` (isotropic) with no image selected or on an
-        invalid value, same "warn/fall back, don't crash" policy as the
-        CLI's ``--spacing``, surfaced here as ``spacing_warning`` instead of
-        a stderr print."""
-        img = self.image_widget.value
-        if img is None:
+        ndim = self._mask_ndim()
+        if ndim is None:
             return None
-        spacing, _ = parse_spacing_input(self.spacing_widget.value, img.data.ndim)
+        spacing, _ = parse_spacing_input(self.spacing_widget.value, ndim)
         return spacing
 
     def _get_current_pipeline_config(self) -> PipelineConfig:
-        junction_cleanup = self.junction_cleanup_widget.value
         return PipelineConfig(
-            extraction=ExtractionConfig(
-                branches=self.extract_branches_widget.value,
-                branch_color_property=self.branch_color_widget.value,
-                branch_text=self.extract_branch_text_widget.value,
-                nodes=self.extract_nodes_widget.value,
-                summary=self.extract_summary_widget.value,
-                fractal_dimension=self.include_fractal_widget.value,
-                mask_radius=self.include_mask_radius_widget.value,
-                junction_cleanup=junction_cleanup,
+            spacing=self._get_current_spacing(),
+            preprocessing=PreprocessingConfig(
+                fill_holes=self.fill_holes_widget.value,
+                max_hole_size=self.max_hole_size_widget.value,
+                opening_radius=self.opening_radius_widget.value,
+                closing_radius=self.closing_radius_widget.value,
+                show_preprocessed=self.show_preprocessed_widget.value,
+            ),
+            postprocessing=PostprocessingConfig(
+                junction_cleanup=self.junction_cleanup_widget.value,
                 cleanup_threshold_factor=self.cleanup_threshold_widget.value,
                 prune_spurs=self.prune_spurs_widget.value,
                 min_spur_length=self.min_spur_length_widget.value,
                 spur_iterations=self.spur_iterations_widget.value,
-                fill_holes=self.fill_holes_widget.value,
-                closing_iterations=self.closing_iterations_widget.value,
-                max_hole_size=self.max_hole_size_widget.value,
-                show_preprocessed=self.show_preprocessed_widget.value,
-                spacing=self._get_current_spacing(),
+            ),
+            feature_extraction=FeatureConfig(
+                fractal_dimension=self.include_fractal_widget.value,
+                radius_features=self.include_mask_radius_widget.value,
+                branch_color_property=self.branch_color_widget.value,
+                branch_text=self.extract_branch_text_widget.value,
             ),
             output=OutputConfig(
-                write_skeleton_npy=self.write_skeleton_npy_widget.value,
-                write_skeleton_png=self.write_skeleton_png_widget.value,
-                write_summary_csv=self.write_summary_csv_widget.value,
+                write_skeleton_masks=self.write_skeleton_masks_widget.value,
+                write_skeleton_radii=self.write_skeleton_radii_widget.value,
+                write_node_h5=self.write_node_h5_widget.value,
                 write_branch_csv=self.write_branch_csv_widget.value,
-                write_node_csv=self.write_node_csv_widget.value,
-                write_radius=self.write_radius_widget.value,
+                write_summary_csv=self.write_summary_csv_widget.value,
                 write_graphml=self.write_graphml_widget.value,
                 write_networkx_graph=self.write_networkx_graph_widget.value,
             ),
         )
 
-    def _set_pipeline_config(self, config: PipelineConfig) -> None:
-        e = config.extraction
-        self.spacing_widget.value = (
-            ",".join(str(s) for s in e.spacing) if e.spacing is not None else ""
-        )
-        self.extract_branches_widget.value = e.branches
-        self.branch_color_widget.value = e.branch_color_property
-        self.extract_branch_text_widget.value = e.branch_text
-        self.extract_nodes_widget.value = e.nodes
-        self.extract_summary_widget.value = e.summary
-        self.include_fractal_widget.value = e.fractal_dimension
-        self.include_mask_radius_widget.value = e.mask_radius
-        self.junction_cleanup_widget.value = e.junction_cleanup
-        self.cleanup_threshold_widget.value = e.cleanup_threshold_factor
-        self.prune_spurs_widget.value = e.prune_spurs
-        self.min_spur_length_widget.value = e.min_spur_length
-        self.spur_iterations_widget.value = e.spur_iterations
-        self.fill_holes_widget.value = e.fill_holes
-        self.closing_iterations_widget.value = e.closing_iterations
-        self.max_hole_size_widget.value = e.max_hole_size
-        self.show_preprocessed_widget.value = e.show_preprocessed
-
-        o = config.output
-        self.write_skeleton_npy_widget.value = o.write_skeleton_npy
-        self.write_skeleton_png_widget.value = o.write_skeleton_png
-        self.write_summary_csv_widget.value = o.write_summary_csv
-        self.write_branch_csv_widget.value = o.write_branch_csv
-        self.write_node_csv_widget.value = o.write_node_csv
-        self.write_radius_widget.value = o.write_radius
-        self.write_graphml_widget.value = o.write_graphml
-        self.write_networkx_graph_widget.value = o.write_networkx_graph
-
-        # A loaded config file can itself contain an inconsistent
-        # combination (e.g. write_radius=true with mask_radius=false) -
-        # reconcile after setting the raw values so the widget never
-        # displays one, rather than only preventing it going forward.
-        self._reconcile_dependent_widgets()
+    def _set_pipeline_config(
+        self, config: PipelineConfig, *, stages: tuple[int, ...] = STAGES
+    ) -> None:
+        """Set the widgets from *config*: the settings of *stages*, plus display and output."""
+        # Change settings without a live preview firing for every widget
+        live = self.live_preview_widget.value
+        self.live_preview_widget.value = False
+        try:
+            if SKELETONIZE in stages:
+                if config.spacing is not None:
+                    self.spacing_widget.value = ",".join(
+                        f"{s:g}" for s in config.spacing
+                    )
+                p = config.preprocessing
+                self.fill_holes_widget.value = p.fill_holes
+                self.max_hole_size_widget.value = p.max_hole_size
+                self.opening_radius_widget.value = p.opening_radius
+                self.closing_radius_widget.value = p.closing_radius
+                self.show_preprocessed_widget.value = p.show_preprocessed
+            if POSTPROCESS in stages:
+                c = config.postprocessing
+                self.junction_cleanup_widget.value = c.junction_cleanup
+                self.cleanup_threshold_widget.value = c.cleanup_threshold_factor
+                self.prune_spurs_widget.value = c.prune_spurs
+                self.min_spur_length_widget.value = c.min_spur_length
+                self.spur_iterations_widget.value = c.spur_iterations
+            f = config.feature_extraction
+            if FEATURES in stages:
+                self.include_fractal_widget.value = f.fractal_dimension
+                self.include_mask_radius_widget.value = f.radius_features
+            self.branch_color_widget.value = f.branch_color_property
+            self.extract_branch_text_widget.value = f.branch_text
+            o = config.output
+            self.write_skeleton_masks_widget.value = o.write_skeleton_masks
+            self.write_skeleton_radii_widget.value = o.write_skeleton_radii
+            self.write_node_h5_widget.value = o.write_node_h5
+            self.write_branch_csv_widget.value = o.write_branch_csv
+            self.write_summary_csv_widget.value = o.write_summary_csv
+            self.write_graphml_widget.value = o.write_graphml
+            self.write_networkx_graph_widget.value = o.write_networkx_graph
+        finally:
+            self._live_timer.stop()
+            self.live_preview_widget.value = live
+        self._update_enabled_states()
         self._update_output_dir_controls()
+        self._refresh_status()
+
+    def _display_options(self) -> DisplayOptions:
+        return DisplayOptions(
+            branches=self.show_branches_widget.value,
+            branch_color_property=self.branch_color_widget.value,
+            branch_text=self.extract_branch_text_widget.value,
+            nodes=self.show_nodes_widget.value,
+            summary=self.show_summary_widget.value,
+            radius=self.show_radius_widget.value,
+        )
+
+    # ------------------------------------------------------------------
+    # Dependent widgets and status
+    # ------------------------------------------------------------------
+
+    def _update_enabled_states(self, *_) -> None:
+        """Enable each setting only while the setting it refines is on."""
+        self.max_hole_size_widget.enabled = self.fill_holes_widget.value
+        preprocessing_active = (
+            self.fill_holes_widget.value
+            or self.opening_radius_widget.value > 0
+            or self.closing_radius_widget.value > 0
+        )
+        self.show_preprocessed_widget.enabled = preprocessing_active
+        if not preprocessing_active:
+            self.show_preprocessed_widget.value = False
+        self.cleanup_threshold_widget.enabled = self.junction_cleanup_widget.value
+        self.min_spur_length_widget.enabled = self.prune_spurs_widget.value
+        self.spur_iterations_widget.enabled = self.prune_spurs_widget.value
+
+        # Fractal dimension is measured on the cleaned skeleton, in its own spacing
+        source = self._stage_source(FEATURES)
+        spacing = (
+            source.data.spacing
+            if isinstance(source, Result)
+            else self._get_current_spacing()
+        )
+        anisotropic = spacing is not None and len(set(spacing)) > 1
+        self.fractal_anisotropic_warning.visible = (
+            self.include_fractal_widget.value and anisotropic
+        )
+
+        radius_on = self.include_mask_radius_widget.value
+        self.show_radius_widget.enabled = radius_on
+        if not radius_on:
+            self.show_radius_widget.value = False
+        self.branch_color_widget.enabled = self.show_branches_widget.value
+        self.extract_branch_text_widget.enabled = self.show_branches_widget.value
+        self.branch_color_warning.visible = (
+            self.branch_color_widget.value in _RADIUS_REQUIRED_PROPS and not radius_on
+        )
+
+    def _origin_text(self, result: Result) -> str:
+        if result.source_file is not None:
+            return f"loaded from {result.source_file.name}"
+        return f"made from {self._name_of(result.parent)}"
+
+    def _status_text(self, stage: int, source, config) -> str:
+        """What *stage*'s input is, and how its newest output compares with the current settings."""
+        if source is None:
+            return (
+                "Select an input mask."
+                if stage == SKELETONIZE
+                else f"Select an input, or run {STAGE_NAMES[stage - 1].lower()} first."
+            )
+        lines = []
+        if isinstance(source, Result):
+            lines.append(f"Input {self._name_of(source)}: {self._origin_text(source)}.")
+        latest = self._latest_from(source, stage)
+        if latest is None:
+            lines.append(f"Nothing made from {self._name_of(source)} yet.")
+        else:
+            diff = settings_diff(latest.settings, stage_settings(config, stage))
+            name = self._name_of(latest)
+            if diff:
+                lines.append(f"Newest: {name}, made with other settings ({'; '.join(diff)}).")
+            else:
+                lines.append(f"Newest: {name}, made with the current settings.")
+        return "\n".join(lines)
+
+    def _refresh_status(self, *_) -> None:
+        """Show, per stage, its input and how its newest output compares with the settings."""
+        config = self._get_current_pipeline_config()
+        for stage in STAGES:
+            source = self._stage_source(stage)
+            self.stage_status_labels[stage].value = self._status_text(stage, source, config)
+            self.stage_run_buttons[stage].enabled = source is not None
+        self.run_all_btn.enabled = self.stage_run_buttons[SKELETONIZE].enabled
+
+    def _update_output_dir_controls(self, *_) -> None:
+        """Writing needs an output directory; the voxel lists are always written."""
+        self.output_dir_warning.visible = self._output_dir is None
+        self.export_btn.enabled = self._output_dir is not None
+
+    # ------------------------------------------------------------------
+    # Running stages
+    # ------------------------------------------------------------------
+
+    def _on_run(self, stage: int) -> None:
+        """Run *stage* on its selected input, then every later stage."""
+        source = self._stage_source(stage)
+        if source is None:
+            show_info(self._status_text(stage, None, None))
+            return
+        if stage == SKELETONIZE:
+            _, error = parse_spacing_input(self.spacing_widget.value, self._mask_ndim())
+            if error:
+                show_error(f"Fix the input mask spacing first: {error}")
+                return
+        config = self._get_current_pipeline_config()
+        if stage == SKELETONIZE:
+            self._apply_spacing_to_input(source.name, config.spacing)
+        self._start(source, config, stage, FEATURES, preview=False)
+
+    def _apply_spacing_to_input(self, name: str, spacing) -> None:
+        """Give the input mask the entered spacing as its scale if it has none (Reviewer 2)."""
+        layer = self._input_layer(name)
+        if layer is None or spacing is None:
+            return
+        scale = tuple(float(s) for s in getattr(layer, "scale", ()))
+        if scale and all(s == 1.0 for s in scale) and tuple(spacing) != scale:
+            layer.scale = tuple(spacing)
+            show_info(f"Set the scale of '{name}' to the spacing {tuple(spacing)}.")
+
+    def _schedule_live_preview(self, *_) -> None:
+        if self.live_preview_widget.value:
+            self._live_timer.start()
+
+    def _run_live_preview(self) -> None:
+        """Clean up the selected input skeleton into its single preview layer."""
+        source = self._stage_source(POSTPROCESS)
+        if source is None:
+            return
+        config = self._get_current_pipeline_config()
+        self._start(source, config, POSTPROCESS, POSTPROCESS, preview=True)
+
+    def _start(self, source, config, start: int, stop: int, *, preview: bool) -> None:
+        """Run stages *start*..*stop* from *source*, in a worker thread unless disabled."""
+        if self._worker is not None:
+            # One run at a time: remember only the latest request
+            self._pending = (source, config, start, stop, preview)
+            return
+
+        n = stop - start + 1
+        self.progress_bar.setRange(0, n)
+        self.progress_bar.setValue(0)
+        self._run = {
+            "start": start,
+            "n": n,
+            "source": source,
+            "preview": preview,
+            # with "Keep previous results" off: old result -> its replacement
+            "replace": not preview and not self.keep_previous_widget.value,
+            "replaced": {},
+        }
+        self._run_failed = False
+
+        def events():
+            yield from _stages.run(source, config, start, stop)
+
+        if not self._use_threads:
+            self._worker = "sync"
+            try:
+                for event in events():
+                    self._on_stage_event(event)
+            except (ValueError, RuntimeError, OSError) as e:
+                self._on_run_error(e)
+            finally:
+                self._on_run_finished()
+            return
+
+        from napari.qt.threading import create_worker
+
+        worker = create_worker(events, _start_thread=False)
+        worker.yielded.connect(self._on_stage_event)
+        worker.errored.connect(self._on_run_error)
+        worker.finished.connect(self._on_run_finished)
+        self._worker = worker
+        worker.start()
+
+    def _on_stage_event(self, event) -> None:
+        kind, stage, result = event
+        run = self._run
+        if kind == "started":
+            # A stage reports no progress of its own: show it as busy
+            self.progress_bar.setRange(0, 0)
+            what = "preview of " if run["preview"] else ""
+            self.progress_label.value = (
+                f"Stage {stage + 1}/3: {what}{STAGE_NAMES[stage]}..."
+            )
+            return
+        self.progress_bar.setRange(0, run["n"])
+        self.progress_bar.setValue(stage - run["start"] + 1)
+        if run["preview"]:
+            self._show_preview(result)
+            self.progress_label.value = (
+                f"Preview of cleanup of {self._name_of(result.parent)} updated."
+            )
+            return
+        self._add_result(result)
+        self.progress_label.value = f"{STAGE_NAMES[stage]} done: {self._name_of(result)}."
+        # The next stage's input follows the new result
+        if stage < FEATURES:
+            self._select(stage + 1, result)
+        self._refresh_status()
+
+    def _on_run_error(self, error: Exception) -> None:
+        self._run_failed = True
+        show_error(f"Run failed: {error}")
+        self.progress_label.value = f"Failed: {error}"
+
+    def _on_run_finished(self, *_) -> None:
+        self._worker = None
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(0 if self._run_failed else 1)
+        self._refresh_status()
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            source, config, start, stop, preview = pending
+            self._start(source, config, start, stop, preview=preview)
+
+    # ------------------------------------------------------------------
+    # Results and their layers
+    # ------------------------------------------------------------------
+
+    def _add_result(self, result: Result) -> None:
+        """Register *result* and show it as new layers - or, when replacing, in the old ones."""
+        run = self._run
+        old = None
+        if run["replace"]:
+            # Replace what the same input made before (or what the replaced
+            # input made, further down a chain)
+            parent = result.parent
+            for candidate_parent in (parent, *[o for o, n in run["replaced"].items() if n is parent]):
+                old = self._latest_from(candidate_parent, result.stage)
+                if old is not None:
+                    break
+        result.meta["id"] = next(self._ids)
+        if old is not None:
+            old.meta["replaced"] = True
+            run["replaced"][old] = result
+            self._remove_result_layers(old)
+            del self._results[old.meta["id"]]
+            result.meta["number"] = old.meta.get("number", 0)
+        self._results[result.meta["id"]] = result
+        if result.stage == POSTPROCESS and isinstance(result.parent, Result):
+            self._remove_preview(result.parent)
+        self._render_result(result)
+
+    def _base_names(self, result: Result) -> list[str]:
+        """The unnumbered names of every layer *result* may show as."""
+        if result.stage == SKELETONIZE:
+            return [result.mask_name + s for s in SKELETON_SUFFIXES]
+        if result.stage == POSTPROCESS:
+            return [result.mask_name + s for s in CLEANED_SUFFIXES]
+        return [result.mask_name + s for s in FEATURE_SUFFIXES]
+
+    def _number_for(self, result: Result) -> int:
+        """The smallest number whose names are all still free (0 = no number)."""
+        taken = {layer.name for layer in self._all_layers()}
+        k = 0
+        while any(_numbered(name, k) in taken for name in self._base_names(result)):
+            k += 1
+        return k
+
+    def _render_result(self, result: Result) -> None:
+        """Show *result* as layers: the result itself plus the extras the Display settings ask for.
+
+        Extras switched off are not built now; `_apply_display` builds them
+        the first time they are switched on, and after that only shows or
+        hides them.
+        """
+        if "number" not in result.meta:
+            result.meta["number"] = self._number_for(result)
+        if result.stage == SKELETONIZE:
+            preprocessed = (
+                result.preprocessed if self.show_preprocessed_widget.value else None
+            )
+            made = skeleton_layers(result.mask_name, result.data, preprocessed)
+        elif result.stage == POSTPROCESS:
+            made = skeleton_layers(result.mask_name, result.data, suffix=CLEANED_SUFFIX)
+        else:
+            made = feature_layers(
+                result.mask_name, result.voxels, result.data, self._display_options()
+            )
+        result.meta["name"] = (
+            _numbered(result.mask_name, result.meta["number"])
+            if result.stage == FEATURES
+            else self._main_name(result)
+        )
+        self._add_layers(result, made)
+
+    def _main_name(self, result: Result) -> str:
+        suffix = (SKELETON_LAYER_SUFFIX, CLEANED_SUFFIX, "")[result.stage]
+        return _numbered(result.mask_name + suffix, result.meta["number"])
+
+    def _add_layers(self, result: Result, made) -> None:
+        """Number *made* like *result*, tag it with the result and its kind, and add or update it."""
+        k = result.meta["number"]
+        main = self._main_name(result)
+        for data, meta, layer_type in made:
+            kind = meta["name"].removeprefix(result.mask_name)
+            meta["name"] = _numbered(meta["name"], k)
+            meta["metadata"] = {
+                **meta.get("metadata", {}),
+                _RESULT_KEY: result.meta["id"],
+                _ROLE_KEY: _ROLES[result.stage] if meta["name"] == main else "extra",
+                _KIND_KEY: kind,
+            }
+            try:
+                self._upsert_layer(data, meta, layer_type)
+            except Exception as e:  # noqa: BLE001
+                show_info(f"Failed to add layer {meta.get('name', '<unnamed>')}: {e}")
+
+    def _layer_of_kind(self, result: Result, kind: str):
+        return next(
+            (
+                layer
+                for layer in self._all_layers()
+                if layer.metadata.get(_RESULT_KEY) == result.meta.get("id")
+                and layer.metadata.get(_KIND_KEY) == kind
+            ),
+            None,
+        )
+
+    def _apply_display(self, result: Result, wanted: dict[str, bool], build) -> None:
+        """Show the extras of *result* that are *wanted* and hide the others.
+
+        An extra that is wanted but was never built is built by ``build(kinds)``,
+        which returns layer data tuples for (at least) those kinds.
+        """
+        missing = []
+        for kind, show in wanted.items():
+            layer = self._layer_of_kind(result, kind)
+            if layer is not None:
+                layer.visible = show
+            elif show:
+                missing.append(kind)
+        if missing:
+            made = [
+                t for t in build(missing)
+                if t[1]["name"].removeprefix(result.mask_name) in missing
+            ]
+            self._add_layers(result, made)
+
+    def _remove_result_layers(self, result: Result) -> None:
+        for layer in self._all_layers():
+            if layer.metadata.get(_RESULT_KEY) == result.meta.get("id"):
+                self.viewer.layers.remove(layer)
+
+    def _preview_name(self, source: Result) -> str:
+        return f"{self._name_of(source)} cleanup preview"
+
+    def _show_preview(self, result: Result) -> None:
+        """Show a live-preview cleanup in the one preview layer of its input skeleton."""
+        name = self._preview_name(result.parent)
+        (data, meta, layer_type), *_ = skeleton_layers(
+            result.mask_name, result.data, suffix=CLEANED_SUFFIX
+        )
+        meta["name"] = name
+        meta["metadata"] = {
+            **meta["metadata"],
+            _ROLE_KEY: "preview",
+            _PREVIEW_OF_KEY: result.parent.meta.get("id"),
+        }
+        self._upsert_layer(data, meta, layer_type)
+
+    def _remove_preview(self, source: Result) -> None:
+        for layer in self._all_layers():
+            if (
+                layer.metadata.get(_ROLE_KEY) == "preview"
+                and layer.metadata.get(_PREVIEW_OF_KEY) == source.meta.get("id")
+            ):
+                self.viewer.layers.remove(layer)
+
+    def _upsert_layer(self, data, meta: dict, layer_type: str) -> None:
+        """Add a layer, or replace the plugin's existing layer of that name in place.
+
+        Image/labels layers just get new data; points/shapes are rebuilt at the
+        same position in the layer list (keeping their visibility), since
+        their properties and styling are tied to the number of elements.
+        """
+        layers = self.viewer.layers
+        name = meta["name"]
+        existing = next((layer for layer in layers if layer.name == name), None)
+        if existing is not None and existing.metadata.get(OUTPUT_METADATA_KEY):
+            if layer_type in ("labels", "image") and existing._type_string == layer_type:
+                existing.data = data
+                existing.metadata = dict(meta.get("metadata", {}))
+                if "scale" in meta:
+                    existing.scale = meta["scale"]
+                if layer_type == "image":
+                    existing.reset_contrast_limits()
+                return
+            index = layers.index(existing)
+            visible = existing.visible
+            layers.remove(existing)
+            new = Layer.create(data, meta, layer_type)
+            new.visible = visible
+            layers.insert(index, new)
+            return
+        self.viewer.add_layer(Layer.create(data, meta, layer_type))
+
+    def _selected_measurement(self) -> Result | None:
+        """The newest measurement of the selected cleaned skeleton (Display and Export act on it)."""
+        source = self._stage_source(FEATURES)
+        return self._latest_from(source, FEATURES) if source is not None else None
+
+    def _render_mask_skeleton(self, *_) -> None:
+        """Show or hide the preprocessed mask of the newest skeleton of the selected mask."""
+        mask = self._current_mask()
+        result = self._latest_from(mask, SKELETONIZE) if mask is not None else None
+        if result is None:
+            return
+
+        def build(kinds):
+            if result.preprocessed is None:
+                result.preprocessed = _stages.preprocessed_mask(mask.image, result.config)
+            if result.preprocessed is None:
+                return []
+            return skeleton_layers(result.mask_name, result.data, result.preprocessed)
+
+        self._apply_display(
+            result, {"_preprocessed": self.show_preprocessed_widget.value}, build
+        )
+
+    def _render_selected_features(self, *_) -> None:
+        """Show or hide the layers of the newest measurement of the selected cleaned skeleton."""
+        result = self._selected_measurement()
+        if result is None:
+            return
+        display = self._display_options()
+        wanted = {
+            "_branches": display.branches,
+            "_branch_text": display.branches and display.branch_text,
+            "_branch_and_end_nodes": display.nodes,
+            "_summary": display.summary,
+            "_radius": display.radius,
+        }
+
+        def build(kinds):
+            only = DisplayOptions(
+                branches="_branches" in kinds or "_branch_text" in kinds,
+                branch_color_property=display.branch_color_property,
+                branch_text="_branch_text" in kinds,
+                nodes="_branch_and_end_nodes" in kinds,
+                summary="_summary" in kinds,
+                radius="_radius" in kinds,
+            )
+            return feature_layers(result.mask_name, result.voxels, result.data, only)
+
+        self._apply_display(result, wanted, build)
+
+    def _recolor_branch_layers(self, *_) -> None:
+        """Recolor every branch layer of this plugin by the chosen property, without re-running."""
+        prop = self.branch_color_widget.value
+        for layer in self._all_layers():
+            if not isinstance(layer, Shapes) or "_branches" not in layer.name:
+                continue
+            for key, value in branch_edge_color(layer.properties, prop).items():
+                setattr(layer, key, value)
 
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
 
-    def _on_load_config(self) -> None:
-        """Load configuration from file."""
+    def _on_load_skeleton(self, *_) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            None, "Load saved skeleton", "", self._VOXELS_FILTER
+        )
+        if path:
+            self.load_skeleton(Path(path))
+
+    def load_skeleton(self, path: Path) -> Result | None:
+        """Load a maskel voxel list as a skeleton (``_voxels.h5``) or cleaned skeleton (``_voxels_post.h5``)."""
+        try:
+            result = _stages.load_result(path)
+        except (ValueError, TypeError, OSError, KeyError) as e:
+            show_error(f"Failed to load skeleton: {e}")
+            return None
+        result.meta["id"] = next(self._ids)
+        self._results[result.meta["id"]] = result
+        self._render_result(result)
+        self._select(result.stage + 1, result)
+        # Take the file's settings for the stages still to run
+        later = tuple(s for s in STAGES if s > result.stage)
+        self._set_pipeline_config(result.config, stages=later)
+        self._refresh_status()
+        show_info(
+            f"Loaded '{path.name}' as {self._name_of(result)}: continue at "
+            f"{STAGE_NAMES[result.stage + 1].lower()}."
+        )
+        return result
+
+    def _on_load_config(self, *_) -> None:
         try:
             config_path, _ = QFileDialog.getOpenFileName(
-                None,
-                "Load Pipeline Configuration",
-                "",
-                self._CONFIG_FILTER,
+                None, "Load Pipeline Configuration", "", self._CONFIG_FILTER
             )
             if not config_path:
                 return
-
-            pipeline_config = load_pipeline_config(Path(config_path))
-            self._set_pipeline_config(pipeline_config)
+            self._set_pipeline_config(load_pipeline_config(Path(config_path)))
             show_info("Configuration loaded")
         except (ValueError, TypeError, OSError) as e:
-            # TypeError: PipelineConfig.from_dict raises it for
-            # structurally-wrong-but-syntactically-valid recipe JSON (e.g.
-            # "extraction" present but not an object) - not just ValueError.
             show_error(f"Failed to load config: {e}")
 
-    def _on_save_config(self) -> None:
-        """Save current configuration to file."""
+    def _on_save_config(self, *_) -> None:
         try:
-            pipeline_config = self._get_current_pipeline_config()
             config_path, _ = QFileDialog.getSaveFileName(
-                None,
-                "Save Pipeline Configuration",
-                "",
-                self._CONFIG_FILTER,
+                None, "Save Pipeline Configuration", "", self._CONFIG_FILTER
             )
             if not config_path:
                 return
-
-            save_pipeline_config(pipeline_config, Path(config_path))
+            save_pipeline_config(self._get_current_pipeline_config(), Path(config_path))
             show_info(f"Configuration saved to {config_path}")
         except (ValueError, OSError) as e:
             show_error(f"Failed to save config: {e}")
 
-    def _on_select_output_dir(self) -> None:
+    def _on_select_output_dir(self, *_) -> None:
         dir_path = QFileDialog.getExistingDirectory(None, "Select Output Directory")
         if dir_path:
             self._output_dir = Path(dir_path)
             self.select_outdir_btn.text = str(self._output_dir)
             self._update_output_dir_controls()
 
-    def _update_output_dir_controls(self, *args) -> None:
-        """Keep the output-directory button and its warning in sync with
-        whether any write option is active. The button is disabled when
-        none is (nothing would be saved, so there's nothing to pick a
-        directory for); the warning shows when one is active but no
-        directory has been selected yet, since results would otherwise
-        silently never be saved. ``self._output_dir`` is a plain attribute
-        (not a magicgui widget), so it has no ``.changed`` signal of its
-        own - this is called directly from ``_on_select_output_dir``
-        instead. Selecting a directory while every write option happens to
-        be off, then re-enabling one later, is unaffected: the previously
-        selected path is preserved either way, only the button's enabled
-        state and the warning change."""
-        any_write_active = any(w.value for w in self._write_option_widgets)
-        self.select_outdir_btn.enabled = any_write_active
-        self.output_dir_warning.visible = any_write_active and self._output_dir is None
+    def _on_export(self, *_) -> list[Path]:
+        """Write the newest measurement of the selected cleaned skeleton, with its voxel lists.
 
-    def _reconcile_dependent_widgets(self, *args) -> None:
-        """Keep every checkbox that's only meaningful while another
-        checkbox is on in sync with that parent: disabled, and - unlike a
-        plain ``.enabled`` toggle, which would otherwise leave it checked
-        while grayed out - explicitly unchecked too. Without this, a
-        config saved while e.g. "Radius features" was on and then turned
-        back off would still have "Write radius matrix" sitting checked,
-        producing a saved JSON with an inconsistent combination like
-        ``write_radius=true, mask_radius=false`` that silently writes
-        nothing. Connected to every parent's ``.changed`` below, and also
-        called once after ``_set_pipeline_config`` sets raw values from a
-        loaded config, so a config file with that same inconsistency gets
-        corrected on load rather than reproduced in the widget."""
-        for parent, dependent in (
-            (self.extract_branches_widget, self.extract_branch_text_widget),
-            (self.extract_branches_widget, self.write_branch_csv_widget),
-            (self.include_mask_radius_widget, self.write_radius_widget),
-            (self.extract_summary_widget, self.write_summary_csv_widget),
-            (self.extract_nodes_widget, self.write_node_csv_widget),
-        ):
-            dependent.enabled = parent.value
-            if not parent.value:
-                dependent.value = False
-
-        preprocessing_active = (
-            self.fill_holes_widget.value or self.closing_iterations_widget.value > 0
-        )
-        self.show_preprocessed_widget.enabled = preprocessing_active
-        if not preprocessing_active:
-            self.show_preprocessed_widget.value = False
-
-    def _recolor_branch_layers(self, *args) -> None:
-        """Recolor existing branch layers without re-running analysis."""
-        prop = self.branch_color_widget.value
-
-        for layer in self.viewer.layers:
-            if not isinstance(layer, Shapes) or not layer.name.endswith("_branches"):
-                continue
-
-            props = layer.properties
-            values = props.get(prop) if props is not None else None
-            if values is not None:
-                numeric = np.asarray(values, dtype=float)
-                finite = numeric[np.isfinite(numeric)]
-                if finite.size > 1 and float(np.min(finite)) < float(np.max(finite)):
-                    vmin = float(np.min(finite))
-                    vmax = float(np.max(finite))
-                    layer.edge_color = prop
-                    layer.edge_colormap = "turbo"
-                    layer.edge_contrast_limits = (vmin, vmax)
-                    continue
-
-            layer.edge_color = "#30d5c8"
-
-    def _on_analyze(self) -> None:
-        """Execute analysis with current settings."""
-        img = self.image_widget.value
-        if img is None:
-            show_info("Please select a label layer")
-            return
-
+        Files go to ``<output>/<mask>/``, named like its layers
+        (``cells_1_summary.csv`` for the layers ``cells_... [1]``).
+        """
+        result = self._selected_measurement()
+        if self._output_dir is None:
+            show_error("Select an output directory first.")
+            return []
+        if result is None:
+            show_error("Run the measurements of the selected cleaned skeleton first.")
+            return []
+        k = result.meta.get("number", 0)
+        stem = result.mask_name + (f"_{k}" if k else "")
+        out = self._output_dir / result.mask_name
+        out.mkdir(parents=True, exist_ok=True)
+        output = self._get_current_pipeline_config().output
+        written: list[Path] = []
         try:
-            t0 = time.perf_counter()
-            pipeline_config = self._get_current_pipeline_config()
-            result = analyze_segmentation_mask(mask=img.data, config=pipeline_config)
-            elapsed = time.perf_counter() - t0
-
-            n_fg = int((img.data > 0).sum())
-            n_skel = int(result.skeleton.sum())
-            show_info(f"Analysis: {n_fg} → {n_skel} skeleton pixels in {elapsed:.3f}s")
-
-            # -- optional: show preprocessed binary layer ----------------
-            if (
-                pipeline_config.extraction.show_preprocessed
-                and result.preprocessed_binary is not None
+            for stage, suffix in (
+                (SKELETONIZE, SKELETON_SUFFIX),
+                (POSTPROCESS, POSTPROCESSED_SUFFIX),
             ):
-                self.viewer.add_layer(
-                    Layer.create(
-                        result.preprocessed_binary,
-                        {"name": f"{img.name}_preprocessed"},
-                        "labels",
-                    )
-                )
+                made = result.of_stage(stage)
+                if made is None:
+                    continue
+                voxels = made.data
+                voxels.attrs["config"] = result.config.to_dict()
+                name = stem + suffix
+                write_voxels(out / f"{name}.h5", voxels)
+                written.append(out / f"{name}.h5")
+                if output.write_skeleton_masks:
+                    write_skeleton_mask(out / f"{name}_mask.h5", voxels)
+                    written.append(out / f"{name}_mask.h5")
+                if output.write_skeleton_radii:
+                    write_skeleton_radii(out / f"{name}_radii.h5", voxels)
+                    written.append(out / f"{name}_radii.h5")
+            written += write_features(out, stem, result.data, output, result.voxels)
+        except (ValueError, OSError) as e:
+            show_error(f"Writing results failed: {e}")
+            return written
+        show_info(f"Wrote {len(written)} file(s) to {out}")
+        return written
 
-            layers = extract_skeleton_layers(
-                result, img.name, config=pipeline_config.extraction
-            )
-            for data, meta, layer_type in layers:
-                try:
-                    layer = Layer.create(data, meta, layer_type)
-                    self.viewer.add_layer(layer)
-                except Exception as e:  # noqa: BLE001
-                    show_info(
-                        f"Failed to add layer {meta.get('name', '<unnamed>')}: {e}"
-                    )
 
-        except (ValueError, RuntimeError, OSError) as e:
-            show_error(f"Analysis failed: {e}")
-            return
-
-        # -- save results to disk if output directory is set - own try/
-        # except so a write failure after a successful analysis is never
-        # conflated with the "Analysis failed" message above. ------------
-        if self._output_dir is not None:
-            try:
-                save_analysis_outputs(
-                    self._output_dir, img.name, result, pipeline_config.output
-                )
-                show_info(f"Results saved to {self._output_dir / img.name}")
-            except (ValueError, OSError) as e:
-                show_error(f"Analysis succeeded, but saving results failed: {e}")
+def _numbered(name: str, k: int) -> str:
+    """napari-style numbering: ``name``, ``name [1]``, ``name [2]``..."""
+    return name if k == 0 else f"{name} [{k}]"
