@@ -22,6 +22,7 @@ from __future__ import annotations
 import itertools
 from pathlib import Path
 
+import numpy as np
 from magicgui.widgets import (
     CheckBox,
     ComboBox,
@@ -52,7 +53,7 @@ from qtpy.QtGui import QPixmap
 from qtpy.QtWidgets import QFileDialog, QLabel, QSizePolicy
 from superqt import QCollapsible
 
-from napari_maskel import _stages
+from napari_maskel import _batch, _stages
 from napari_maskel._stage_indicator import IDLE, StageIndicator
 from napari_maskel._stages import (
     FEATURES,
@@ -337,6 +338,21 @@ class MaskAnalysisWidget(Container):
             tooltip="Radius/diameter statistics, branch volume and surface area "
             "from the distance transform.",
         )
+        self.longest_path_widget = CheckBox(
+            text="Longest shortest path",
+            tooltip="Per object, the longest of the shortest paths between two "
+            "nodes along the skeleton (its graph diameter). Shown as a path "
+            "layer with “Show longest path”.",
+        )
+        self.intensity_widget = ComboBox(
+            label="Intensity image",
+            choices=self._intensity_choices,
+            nullable=True,
+            tooltip="Optional image layer of the mask's shape (e.g. the raw "
+            "microscopy image). Its mean and standard deviation along every "
+            "branch and object are measured (mean_intensity, std_intensity); "
+            "without it, these columns are NA.",
+        )
         stage3_group = self._stage_group(
             FEATURES,
             [
@@ -344,19 +360,30 @@ class MaskAnalysisWidget(Container):
                 self.include_fractal_widget,
                 self.fractal_anisotropic_warning,
                 self.include_mask_radius_widget,
+                self.longest_path_widget,
+                self.intensity_widget,
             ],
         )
 
         # ---------- display (no re-run needed) ----------
-        self.show_branches_widget = CheckBox(text="Show branches", value=True)
+        self.show_branches_widget = CheckBox(
+            text="Show branches",
+            value=True,
+            tooltip="Every branch as a line, coloured by the feature chosen below.",
+        )
         self.branch_color_widget = ComboBox(
             label="Branch color by",
             choices=COLORABLE_BRANCH_PROPERTIES,
             value="tortuosity",
+            tooltip="The branch feature that colours the branches. All branch "
+            "layers share one colour range, so their colours can be compared.",
         )
         self.branch_color_warning = Label(value="⚠️ Requires radius features")
         self.branch_color_warning.visible = False
-        self.extract_branch_text_widget = CheckBox(text="Add branch labels")
+        self.extract_branch_text_widget = CheckBox(
+            text="Add branch labels",
+            tooltip="Write each branch's value of the colour feature next to it.",
+        )
         self.show_nodes_widget = CheckBox(
             text="Show branch and end nodes",
             tooltip="Points at junctions and end points, coloured by degree.",
@@ -371,6 +398,12 @@ class MaskAnalysisWidget(Container):
             enabled=False,
             tooltip="Needs radius features.",
         )
+        self.show_longest_path_widget = CheckBox(
+            text="Show longest path",
+            enabled=False,
+            tooltip="The longest shortest path of every object as a path layer. "
+            "Needs “Longest shortest path” in Measurements.",
+        )
         display_group = Container(
             widgets=[
                 self.show_branches_widget,
@@ -380,17 +413,44 @@ class MaskAnalysisWidget(Container):
                 self.show_nodes_widget,
                 self.show_summary_widget,
                 self.show_radius_widget,
+                self.show_longest_path_widget,
             ]
         )
 
         # ---------- export ----------
-        self.write_summary_csv_widget = CheckBox(text="Summary csv", value=True)
-        self.write_branch_csv_widget = CheckBox(text="Branch csv")
-        self.write_node_h5_widget = CheckBox(text="Nodes (.h5)")
-        self.write_skeleton_masks_widget = CheckBox(text="Skeleton masks (.h5)")
-        self.write_skeleton_radii_widget = CheckBox(text="Skeleton radii (.h5)")
-        self.write_graphml_widget = CheckBox(text="Graph (.graphml)")
-        self.write_networkx_graph_widget = CheckBox(text="networkx graph (.pkl)")
+        self.write_summary_csv_widget = CheckBox(
+            text="Summary csv",
+            value=True,
+            tooltip="<name>_summary.csv: one row of object-level features per object.",
+        )
+        self.write_branch_csv_widget = CheckBox(
+            text="Branch csv",
+            tooltip="<name>_branches.csv: one row per branch, with its end points "
+            "in image and physical coordinates.",
+        )
+        self.write_node_h5_widget = CheckBox(
+            text="Nodes (.h5)",
+            tooltip="<name>_nodes.h5: every skeleton voxel with its degree and "
+            "scaled coordinates.",
+        )
+        self.write_skeleton_masks_widget = CheckBox(
+            text="Skeleton masks (.h5)",
+            tooltip="The skeletons as labels images of the input's shape.",
+        )
+        self.write_skeleton_radii_widget = CheckBox(
+            text="Skeleton radii (.h5)",
+            tooltip="An image of the input's shape holding the radius at every "
+            "skeleton voxel.",
+        )
+        self.write_graphml_widget = CheckBox(
+            text="Graph (.graphml)",
+            tooltip="The skeleton graph of every object, for Gephi, Cytoscape "
+            "or networkx.",
+        )
+        self.write_networkx_graph_widget = CheckBox(
+            text="networkx graph (.pkl)",
+            tooltip="The skeleton graphs as pickled networkx graphs, for Python.",
+        )
         self._write_option_widgets = (
             self.write_summary_csv_widget,
             self.write_branch_csv_widget,
@@ -400,7 +460,10 @@ class MaskAnalysisWidget(Container):
             self.write_graphml_widget,
             self.write_networkx_graph_widget,
         )
-        self.select_outdir_btn = PushButton(text="Select output directory...")
+        self.select_outdir_btn = PushButton(
+            text="Select output directory...",
+            tooltip="The folder that Write results writes to.",
+        )
         self.output_dir_warning = Label(value="⚠️ Please select output directory")
         self.output_dir_warning.visible = False
         self.export_btn = PushButton(text="Write results")
@@ -418,9 +481,25 @@ class MaskAnalysisWidget(Container):
         )
 
         # ---------- recipe ----------
-        self.load_btn = PushButton(text="Load recipe")
-        self.save_btn = PushButton(text="Save recipe")
-        config_group = Container(widgets=[self.load_btn, self.save_btn])
+        self.load_btn = PushButton(
+            text="Load recipe",
+            tooltip="Set every setting from a recipe (.json) saved here or used "
+            "with the maskel command line.",
+        )
+        self.save_btn = PushButton(
+            text="Save recipe",
+            tooltip="Save every setting as a recipe (.json), to rerun it here or "
+            "with `maskel run --config` on many files.",
+        )
+        self.run_folder_btn = PushButton(
+            text="Run recipe on a folder...",
+            tooltip="Run all 3 stages with the current settings on every image "
+            "in a folder (as `maskel run` does), writing the outputs ticked "
+            "under Export to an output folder. Nothing is added to the viewer.",
+        )
+        config_group = Container(
+            widgets=[self.load_btn, self.save_btn, self.run_folder_btn]
+        )
 
         # ---------- logo + run all + the running stage ----------
         self.logo = self._build_logo_label()
@@ -499,6 +578,8 @@ class MaskAnalysisWidget(Container):
             self.spur_iterations_widget,
             self.include_fractal_widget,
             self.include_mask_radius_widget,
+            self.longest_path_widget,
+            self.intensity_widget,
         ]
         for widget in settings:
             widget.changed.connect(self._update_enabled_states)
@@ -520,6 +601,7 @@ class MaskAnalysisWidget(Container):
             self.show_nodes_widget,
             self.show_summary_widget,
             self.show_radius_widget,
+            self.show_longest_path_widget,
         ):
             widget.changed.connect(self._update_enabled_states)
             widget.changed.connect(self._render_selected_features)
@@ -532,6 +614,7 @@ class MaskAnalysisWidget(Container):
         self.export_btn.clicked.connect(self._on_export)
         self.load_btn.clicked.connect(self._on_load_config)
         self.save_btn.clicked.connect(self._on_save_config)
+        self.run_folder_btn.clicked.connect(self._on_run_folder)
         self.run_all_btn.clicked.connect(lambda *_: self._on_run(SKELETONIZE))
 
     def _connect_viewer(self) -> None:
@@ -604,6 +687,19 @@ class MaskAnalysisWidget(Container):
             (l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(SKELETONIZE)
         ]
 
+    def _intensity_choices(self, *_) -> list[str]:
+        """Image layers that can be measured along the skeleton."""
+        from napari.layers import Image
+
+        return [l.name for l in self._all_layers() if isinstance(l, Image)]
+
+    def _current_intensity(self) -> Mask | None:
+        name = self.intensity_widget.value
+        layer = next((l for l in self._all_layers() if l.name == name), None)
+        if layer is None:
+            return None
+        return Mask(name, np.asarray(layer.data))
+
     def _cleaned_choices(self, *_) -> list[tuple[str, int]]:
         return [
             (l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(POSTPROCESS)
@@ -615,6 +711,7 @@ class MaskAnalysisWidget(Container):
     def _reset_input_choices(self, *_) -> None:
         for stage in STAGES:
             self._stage_input_widget(stage).reset_choices()
+        self.intensity_widget.reset_choices()
         self._refresh_status()
 
     def _input_layer(self, name: str | None):
@@ -733,6 +830,7 @@ class MaskAnalysisWidget(Container):
             feature_extraction=FeatureConfig(
                 fractal_dimension=self.include_fractal_widget.value,
                 radius_features=self.include_mask_radius_widget.value,
+                longest_shortest_path=self.longest_path_widget.value,
                 branch_color_property=self.branch_color_widget.value,
                 branch_text=self.extract_branch_text_widget.value,
             ),
@@ -777,6 +875,7 @@ class MaskAnalysisWidget(Container):
             if FEATURES in stages:
                 self.include_fractal_widget.value = f.fractal_dimension
                 self.include_mask_radius_widget.value = f.radius_features
+                self.longest_path_widget.value = f.longest_shortest_path
             self.branch_color_widget.value = f.branch_color_property
             self.extract_branch_text_widget.value = f.branch_text
             o = config.output
@@ -802,6 +901,7 @@ class MaskAnalysisWidget(Container):
             nodes=self.show_nodes_widget.value,
             summary=self.show_summary_widget.value,
             radius=self.show_radius_widget.value,
+            longest_path=self.show_longest_path_widget.value,
         )
 
     # ------------------------------------------------------------------
@@ -839,6 +939,10 @@ class MaskAnalysisWidget(Container):
         self.show_radius_widget.enabled = radius_on
         if not radius_on:
             self.show_radius_widget.value = False
+        path_on = self.longest_path_widget.value
+        self.show_longest_path_widget.enabled = path_on
+        if not path_on:
+            self.show_longest_path_widget.value = False
         self.branch_color_widget.enabled = self.show_branches_widget.value
         self.extract_branch_text_widget.enabled = self.show_branches_widget.value
         self.branch_color_warning.visible = (
@@ -865,7 +969,9 @@ class MaskAnalysisWidget(Container):
         if latest is None:
             lines.append(f"Nothing made from {self._name_of(source)} yet.")
         else:
-            diff = settings_diff(latest.settings, stage_settings(config, stage))
+            diff = settings_diff(
+                latest.settings, self._stage_settings_now(config, stage)
+            )
             name = self._name_of(latest)
             if diff:
                 lines.append(
@@ -874,6 +980,13 @@ class MaskAnalysisWidget(Container):
             else:
                 lines.append(f"Newest: {name}, made with the current settings.")
         return "\n".join(lines)
+
+    def _stage_settings_now(self, config: PipelineConfig, stage: int) -> dict:
+        """*stage*'s settings as a run would use them now, including the intensity image."""
+        settings = stage_settings(config, stage)
+        if stage == FEATURES:
+            settings["intensity_image"] = self.intensity_widget.value
+        return settings
 
     def _refresh_status(self, *_) -> None:
         """Show, per stage, its input and how its newest output compares with the settings."""
@@ -953,8 +1066,12 @@ class MaskAnalysisWidget(Container):
         }
         self._run_failed = False
 
+        intensity = self._current_intensity() if stop >= FEATURES else None
+
         def events():
-            yield from _stages.run(source, config, start, stop)
+            yield from _stages.run(
+                source, config, start, stop, intensity=intensity, progress=not preview
+            )
 
         if not self._use_threads:
             self._worker = "sync"
@@ -979,6 +1096,10 @@ class MaskAnalysisWidget(Container):
     def _on_stage_event(self, event) -> None:
         kind, stage, result = event
         run = self._run
+        if kind == "progress":
+            if not run["preview"]:
+                self.stage_indicator.set_progress(*result)
+            return
         if kind == "started":
             run["current"] = stage
             if not run["preview"]:
@@ -1236,6 +1357,7 @@ class MaskAnalysisWidget(Container):
             "_branch_and_end_nodes": display.nodes,
             "_summary": display.summary,
             "_radius": display.radius,
+            "_longest_path": display.longest_path,
         }
 
         def build(kinds):
@@ -1246,6 +1368,7 @@ class MaskAnalysisWidget(Container):
                 nodes="_branch_and_end_nodes" in kinds,
                 summary="_summary" in kinds,
                 radius="_radius" in kinds,
+                longest_path="_longest_path" in kinds,
             )
             return feature_layers(result.mask_name, result.voxels, result.data, only)
 
@@ -1326,6 +1449,60 @@ class MaskAnalysisWidget(Container):
             show_info(f"Configuration saved to {config_path}")
         except (ValueError, OSError) as e:
             show_error(f"Failed to save config: {e}")
+
+    def _on_run_folder(self, *_) -> None:
+        in_dir = QFileDialog.getExistingDirectory(None, "Folder of masks to run")
+        if not in_dir:
+            return
+        out_dir = QFileDialog.getExistingDirectory(
+            None, "Output folder", str(self._output_dir or in_dir)
+        )
+        if out_dir:
+            self.run_folder(Path(in_dir), Path(out_dir))
+
+    def run_folder(self, in_dir: Path, out_dir: Path) -> None:
+        """Run the current recipe on every image in *in_dir*, writing to *out_dir*."""
+        if self._worker is not None:
+            show_info("Wait until the current run has finished.")
+            return
+        paths = _batch.folder_inputs(in_dir)
+        if not paths:
+            show_error(f"No images maskel can read in {in_dir}.")
+            return
+        config = self._get_current_pipeline_config()
+        self._run = {"preview": False}
+        self._run_failed = False
+
+        def show(event) -> None:
+            index, total, path = event
+            self.stage_indicator.set_phase(f"Folder {index}/{total}: {path.name}")
+
+        def finished(*_) -> None:
+            self._worker = None
+            self.stage_indicator.set_phase(IDLE)
+            if not self._run_failed:
+                show_info(f"Ran {len(paths)} image(s); outputs are in {out_dir}.")
+
+        events = _batch.run_folder(paths, out_dir, config)
+        if not self._use_threads:
+            self._worker = "sync"
+            try:
+                for event in events:
+                    show(event)
+            except (ValueError, RuntimeError, OSError) as e:
+                self._on_run_error(e)
+            finally:
+                finished()
+            return
+
+        from napari.qt.threading import create_worker
+
+        worker = create_worker(lambda: (yield from events), _start_thread=False)
+        worker.yielded.connect(show)
+        worker.errored.connect(self._on_run_error)
+        worker.finished.connect(finished)
+        self._worker = worker
+        worker.start()
 
     def _on_select_output_dir(self, *_) -> None:
         dir_path = QFileDialog.getExistingDirectory(None, "Select Output Directory")

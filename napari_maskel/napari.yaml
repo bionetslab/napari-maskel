@@ -12,6 +12,24 @@ contributions:
   - id: napari-maskel.analyze_mask
     title: Analyze mask
     python_name: napari_maskel._napari:MaskAnalysisWidget
+  - id: napari-maskel.explore_branches
+    title: Explore branches
+    python_name: napari_maskel._explorer:FeatureExplorerWidget
+  - id: napari-maskel.sample_2d
+    title: Branching tubes (2D)
+    python_name: napari_maskel._sample_data:make_sample_2d
+  - id: napari-maskel.sample_3d
+    title: Branching tubes (3D)
+    python_name: napari_maskel._sample_data:make_sample_3d
+  sample_data:
+  - command: napari-maskel.sample_2d
+    key: tubes_2d
+    display_name: Branching tubes (2D)
+  - command: napari-maskel.sample_3d
+    key: tubes_3d
+    display_name: Branching tubes (3D)
   widgets:
   - command: napari-maskel.analyze_mask
     display_name: Analyze mask
+  - command: napari-maskel.explore_branches
+    display_name: Explore branches

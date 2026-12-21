@@ -64,10 +64,18 @@ class StageIndicator(QWidget):
             self.icon.clear()
             self.label.setText("")
             return
-        self.label.setText(STAGE_VERBS[phase])
+        # A stage number, or any other text (e.g. a folder run's file)
+        self.label.setText(STAGE_VERBS[phase] if isinstance(phase, int) else phase)
         self._start = time.monotonic()
         self._wiggle()
         self._timer.start()
+
+    def set_progress(self, done: int, total: int) -> None:
+        """Add how many objects of the running stage are done (with more than one object)."""
+        if not isinstance(self.phase, int):
+            return
+        verb = STAGE_VERBS[self.phase]
+        self.label.setText(f"{verb} {done}/{total} objects" if total > 1 else verb)
 
     def _wiggle(self) -> None:
         t = time.monotonic() - self._start

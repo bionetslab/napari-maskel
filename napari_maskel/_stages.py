@@ -12,7 +12,9 @@ the results of different settings can be kept side by side and compared;
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
+import queue
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -139,13 +141,30 @@ class Result:
         return next((r for r in self.chain() if r.stage == stage), None)
 
 
-def run_stage(stage: int, source: Mask | Result, config: PipelineConfig) -> Result:
-    """Run *stage* on *source* (a `Mask` for stage 1, the previous stage's `Result` otherwise)."""
+def run_stage(
+    stage: int,
+    source: Mask | Result,
+    config: PipelineConfig,
+    *,
+    intensity: Mask | None = None,
+    progress: Callable[[int, int], None] | None = None,
+) -> Result:
+    """Run *stage* on *source* (a `Mask` for stage 1, the previous stage's `Result` otherwise).
+
+    *intensity* (an image named like a mask) is measured along the skeleton
+    in stage 3. *progress(done, total)* is called after every object in
+    stages 1 and 3.
+    """
     settings = stage_settings(config, stage)
     if stage == SKELETONIZE:
         if not isinstance(source, Mask):
             raise ValueError("Skeletonize needs an input mask.")
-        voxels = skeletonize(source.image, config.preprocessing, spacing=config.spacing)
+        voxels = skeletonize(
+            source.image,
+            config.preprocessing,
+            spacing=config.spacing,
+            progress=progress,
+        )
         voxels.attrs = {"stage": "skeletonize", "source": source.name}
         preprocessed = (
             preprocessed_mask(source.image, config)
@@ -179,8 +198,11 @@ def run_stage(stage: int, source: Mask | Result, config: PipelineConfig) -> Resu
             summary=True,
             branches=True,
             nodes=True,
+            intensity=None if intensity is None else np.asarray(intensity.image),
+            progress=progress,
         )
     )
+    settings["intensity_image"] = None if intensity is None else intensity.name
     return Result(stage, source.mask_name, features, settings, config, source)
 
 
@@ -189,17 +211,44 @@ def run(
     config: PipelineConfig,
     start: int,
     stop: int = FEATURES,
-) -> Iterator[tuple[str, int, Result | None]]:
+    *,
+    intensity: Mask | None = None,
+    progress: bool = False,
+) -> Iterator[tuple[str, int, Any]]:
     """Run the stages *start* to *stop*, each on the result of the one before.
 
     Yields ``("started", stage, None)`` before and ``("finished", stage,
     result)`` after every stage, so a caller (e.g. a worker thread) can
-    report progress and show each result as soon as it is there.
+    report progress and show each result as soon as it is there. With
+    *progress*, also ``("progress", stage, (done, total))`` after every
+    object of stages 1 and 3.
     """
     for stage in range(start, stop + 1):
         yield "started", stage, None
-        source = run_stage(stage, source, config)
+        if not progress:
+            source = run_stage(stage, source, config, intensity=intensity)
+        else:
+            source = yield from _with_progress(stage, source, config, intensity)
         yield "finished", stage, source
+
+
+def _with_progress(stage, source, config, intensity):
+    """Run *stage* in a helper thread, yielding its progress events; return its result."""
+    events: queue.Queue = queue.Queue()
+
+    def report(done: int, total: int) -> None:
+        events.put((done, total))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            run_stage, stage, source, config, intensity=intensity, progress=report
+        )
+        while not (future.done() and events.empty()):
+            try:
+                yield "progress", stage, events.get(timeout=0.05)
+            except queue.Empty:
+                pass
+        return future.result()
 
 
 def preprocessed_mask(image: np.ndarray, config: PipelineConfig) -> np.ndarray | None:

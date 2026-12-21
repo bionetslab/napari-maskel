@@ -135,6 +135,7 @@ FEATURE_SUFFIXES = (
     "_branch_and_end_nodes",
     "_summary",
     "_radius",
+    "_longest_path",
 )
 
 
@@ -148,6 +149,7 @@ class DisplayOptions:
     nodes: bool = False
     summary: bool = True
     radius: bool = False
+    longest_path: bool = False
 
 
 def _base_meta(
@@ -222,6 +224,11 @@ def feature_layers(
         node_layer = _node_layer(base_name, features, spacing)
         if node_layer is not None:
             layers.append(node_layer)
+
+    if display.longest_path:
+        path_layer = _longest_path_layer(base_name, features, voxels.shape, spacing)
+        if path_layer is not None:
+            layers.append(path_layer)
 
     if display.summary:
         summary_layer = _summary_layer(base_name, features, spacing)
@@ -348,6 +355,41 @@ def _branch_text_layer(
     return (points, meta, "points")
 
 
+def _longest_path_layer(
+    base_name: str,
+    features: list[LabelFeatures],
+    image_shape: tuple[int, ...],
+    spacing: tuple[float, ...] | None,
+) -> "napari.types.LayerDataTuple | None":  # noqa: F821
+    """The longest shortest path of every label as one path, or None if it was not measured."""
+    paths, rows = [], []
+    for result in features:
+        path = getattr(result, "longest_path", None)
+        if path is None or len(path) < 2:
+            continue
+        paths.append(np.asarray(path, dtype=float))
+        rows.append(
+            {
+                "object_id": result.object_id,
+                "longest_shortest_path": result.summary.get("longest_shortest_path"),
+            }
+        )
+    if not paths:
+        return None
+    meta = _base_meta(f"{base_name}_longest_path", base_name, spacing)
+    meta.update(
+        {
+            "shape_type": "path",
+            "properties": {k: [r[k] for r in rows] for k in rows[0]},
+            "face_color": "transparent",
+            "edge_color": "#ff2fb3",
+            "edge_width": 2 * _proportional_edge_width(image_shape),
+            "opacity": 1.0,
+        }
+    )
+    return (paths, meta, "shapes")
+
+
 def _summary_layer(
     base_name: str,
     features: list[LabelFeatures],
@@ -427,3 +469,112 @@ def _node_layer(
         }
     )
     return (np.concatenate(coords).astype(float), meta, "points")
+
+
+# ----------------------------------------------------------------------
+# Reading written tables back (Reviewer 2: reload and compare earlier results)
+# ----------------------------------------------------------------------
+
+
+def _axis_columns(table: pd.DataFrame, prefix: str) -> list[str]:
+    columns = [c for c in table.columns if c.startswith(prefix)]
+    return sorted(columns, key=lambda c: int(c.rsplit("-", 1)[1]))
+
+
+def _spacing_from_branch_table(table: pd.DataFrame) -> tuple[float, ...] | None:
+    """The spacing behind a branch table: physical over image coordinates, per axis."""
+    image = table[_axis_columns(table, "image-coord-src-")].to_numpy(float)
+    physical = table[_axis_columns(table, "coord-src-")].to_numpy(float)
+    spacing = []
+    for axis in range(image.shape[1]):
+        nonzero = image[:, axis] != 0
+        if not nonzero.any():
+            spacing.append(1.0)
+            continue
+        spacing.append(float(np.median(physical[nonzero, axis] / image[nonzero, axis])))
+    return None if all(s == 1.0 for s in spacing) else tuple(spacing)
+
+
+def branch_layer_from_csv(
+    path, color_property: str = "tortuosity"
+) -> "napari.types.LayerDataTuple":  # noqa: F821
+    """A Shapes layer from a written ``<name>_branches.csv``: one line per branch.
+
+    The table has each branch's two end points, not its path, so a branch is
+    drawn as the straight line between them; its features are the table's
+    columns. Load the ``*_voxels_post.h5`` file and measure it again for the
+    exact paths.
+    """
+    from pathlib import Path
+
+    path = Path(path)
+    table = pd.read_csv(path, na_values=["NA"])
+    src = _axis_columns(table, "image-coord-src-")
+    dst = _axis_columns(table, "image-coord-dst-")
+    if not src or len(src) != len(dst):
+        raise ValueError(
+            f"{path.name} has no branch end points (image-coord-src-*/dst-*); "
+            "it was written by maskel < 3.1."
+        )
+    lines = [
+        np.stack([row[src].to_numpy(float), row[dst].to_numpy(float)])
+        for _, row in table.iterrows()
+    ]
+    name = path.stem.removesuffix("_branches")
+    spacing = _spacing_from_branch_table(table)
+    shape = tuple(
+        int(max(table[s].max(), table[d].max())) + 1
+        for s, d in zip(src, dst, strict=True)
+    )
+    meta = _base_meta(f"{name}_branches (from csv)", name, spacing)
+    meta.update(
+        {
+            "shape_type": "path",
+            "properties": table,
+            "face_color": "transparent",
+            "edge_width": _proportional_edge_width(shape),
+            "opacity": 0.95,
+            **branch_edge_color(table, color_property),
+        }
+    )
+    return (lines, meta, "shapes")
+
+
+def node_layer_from_h5(path) -> "napari.types.LayerDataTuple":  # noqa: F821
+    """A Points layer from a written ``<name>_nodes.h5``: its branch and end nodes."""
+    from pathlib import Path
+
+    import h5py
+
+    path = Path(path)
+    with h5py.File(path, "r") as f:
+        if "coords" not in f or "degree" not in f:
+            raise ValueError(f"{path.name} is not a maskel nodes file.")
+        coords = f["coords"][()]
+        degree = f["degree"][()]
+        label = f["label"][()] if "label" in f else np.zeros(len(degree), int)
+        radius = f["radius"][()] if "radius" in f else np.full(len(degree), np.nan)
+        spacing = (
+            tuple(float(s) for s in f.attrs["spacing"])
+            if "spacing" in f.attrs
+            else None
+        )
+    keep = degree != 2
+    name = path.stem.removesuffix("_nodes")
+    meta = _base_meta(f"{name}_branch_and_end_nodes (from h5)", name, spacing)
+    meta.update(
+        {
+            "properties": {
+                "degree": degree[keep],
+                "object_id": label[keep],
+                "radius": radius[keep],
+            },
+            "symbol": "disc",
+            "size": 3,
+            **_POINT_SIZE_KWARGS,
+            "face_color": "degree",
+            "face_colormap": "viridis",
+            "opacity": 0.8,
+        }
+    )
+    return (coords[keep].astype(float), meta, "points")

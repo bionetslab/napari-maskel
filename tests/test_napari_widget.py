@@ -582,3 +582,96 @@ def test_indicator_names_the_running_stage(widget):
         assert not indicator.icon.pixmap().isNull()
     indicator.set_phase(IDLE)
     assert indicator.text == ""
+
+
+# ---------------------------------------------------------------------------
+# Reviewer requests: progress per object, tooltips, intensity, longest path,
+# folder runs
+# ---------------------------------------------------------------------------
+
+
+def test_every_control_has_a_tooltip(widget):
+    from magicgui.widgets import Container, Label
+
+    def controls(container):
+        for w in container:
+            if isinstance(w, Container):
+                yield from controls(w)
+            elif not isinstance(w, Label):
+                yield w
+
+    missing = [
+        w.label or getattr(w, "text", "") for w in controls(widget) if not w.tooltip
+    ]
+    assert missing == []
+
+
+def test_indicator_counts_objects_within_a_stage(widget):
+    texts = []
+    original = widget._on_stage_event
+
+    def spy(event):
+        original(event)
+        if event[0] == "progress":
+            texts.append(widget.stage_indicator.text)
+
+    widget._on_stage_event = spy
+    widget._on_run(SKELETONIZE)
+    assert "1/3 Skeletonizing… 2/2 objects" in texts
+    assert "3/3 Measuring… 2/2 objects" in texts
+    assert widget.stage_indicator.text == ""
+
+
+def test_intensity_image_is_measured_and_part_of_the_settings(widget, viewer):
+    from napari.layers import Image
+
+    viewer.add_layer(Image(np.full((40, 80), 5.0), name="signal"))
+    widget.intensity_widget.reset_choices()
+    widget.intensity_widget.value = "signal"
+    widget._on_run(SKELETONIZE)
+    result = widget._selected_measurement()
+    assert all(f.summary["mean_intensity"] == 5.0 for f in result.data)
+    assert result.settings["intensity_image"] == "signal"
+    # Another intensity image counts as other settings in the status
+    widget.intensity_widget.value = None
+    config = widget._get_current_pipeline_config()
+    status = widget._status_text(FEATURES, result.parent, config)
+    assert "other settings" in status and "intensity_image" in status
+
+
+def test_without_intensity_image_the_columns_are_na(widget):
+    widget._on_run(SKELETONIZE)
+    result = widget._selected_measurement()
+    assert all(np.isnan(f.summary["mean_intensity"]) for f in result.data)
+
+
+def test_longest_path_layer_needs_the_measurement(widget, viewer):
+    assert not widget.show_longest_path_widget.enabled
+    widget.longest_path_widget.value = True
+    assert widget.show_longest_path_widget.enabled
+    widget._on_run(SKELETONIZE)
+    widget.show_longest_path_widget.value = True
+    layer = viewer.layers["cells_longest_path"]
+    assert len(layer.data) == 2  # one path per object
+    lengths = layer.features["longest_shortest_path"].to_numpy()
+    assert (lengths > 0).all()
+
+
+def test_run_recipe_on_a_folder(widget, viewer, tmp_path):
+    import tifffile
+
+    masks = tmp_path / "masks"
+    masks.mkdir()
+    tifffile.imwrite(masks / "a.tif", two_object_mask().astype(np.uint8))
+    tifffile.imwrite(masks / "b.tif", two_object_mask().astype(np.uint8))
+    (masks / "notes.txt").write_text("not an image")
+    phases = []
+    original = widget.stage_indicator.set_phase
+    widget.stage_indicator.set_phase = lambda p: (phases.append(p), original(p))
+    widget.write_branch_csv_widget.value = True
+    before = _names(viewer)
+    widget.run_folder(masks, tmp_path / "out")
+    written = {p.name for p in (tmp_path / "out").iterdir()}
+    assert {"a_summary.csv", "a_branches.csv", "b_summary.csv"} <= written
+    assert phases == ["Folder 1/2: a.tif", "Folder 2/2: b.tif", IDLE]
+    assert _names(viewer) == before  # nothing added to the viewer

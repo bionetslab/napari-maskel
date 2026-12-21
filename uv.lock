@@ -1655,7 +1655,7 @@ wheels = [
 [[package]]
 name = "maskel"
 version = "3.0.0"
-source = { registry = "https://pypi.org/simple" }
+source = { editable = "../maskel" }
 dependencies = [
     { name = "argcomplete" },
     { name = "h5py" },
@@ -1668,10 +1668,27 @@ dependencies = [
     { name = "skan" },
     { name = "tifffile" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/11/83/a90a98fe27f5cea92f5adfb39c6d7bf3413a726752be0c7b20451c04b62e/maskel-3.0.0.tar.gz", hash = "sha256:41ad479d52e0743361a21ce46935ecac5bd1ec58977f870bb10f5a689261f41c", size = 55623, upload-time = "2026-12-21T14:05:41.752Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/fa/14/38bf215b54716a053d926c3f3bf87242005c47ac080f9d0ce838f345c0c8/maskel-3.0.0-py3-none-any.whl", hash = "sha256:66572dec91d4e553783401e1a3c5ef2c1e9b5c8303cb1dce96b7101866ef35c3", size = 47079, upload-time = "2026-12-21T14:05:40.547Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "argcomplete", specifier = ">=3.6.0" },
+    { name = "h5py", specifier = ">=3.12" },
+    { name = "itk", specifier = ">=5.4.6" },
+    { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6" },
+    { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
+    { name = "networkx", specifier = ">=3.4" },
+    { name = "nibabel", marker = "extra == 'dev'", specifier = ">=5.4.2" },
+    { name = "numba", specifier = ">=0.65.0" },
+    { name = "numpy", specifier = ">=2.4.4" },
+    { name = "pillow", specifier = ">=12.2.0" },
+    { name = "pooch", marker = "extra == 'dev'", specifier = ">=1.9.0" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.2" },
+    { name = "scikit-image", marker = "extra == 'dev'", specifier = ">=0.26.0" },
+    { name = "scipy", specifier = ">=1.17.1" },
+    { name = "skan", specifier = ">=0.13.1" },
+    { name = "tifffile", specifier = ">=2026.3.3" },
 ]
+provides-extras = ["dev", "docs"]
 
 [[package]]
 name = "matplotlib"
@@ -1958,7 +1975,7 @@ docs = [
 
 [package.metadata]
 requires-dist = [
-    { name = "maskel", specifier = ">=3.0.0,<4.0.0" },
+    { name = "maskel", editable = "../maskel" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
     { name = "napari" },
