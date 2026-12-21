@@ -75,6 +75,7 @@ from napari_maskel.napari_layers import (
     branch_edge_color,
     feature_layers,
     parse_spacing_input,
+    shared_color_limits,
     skeleton_layers,
 )
 from napari_maskel.napari_layers import SKELETON_SUFFIX as SKELETON_LAYER_SUFFIX
@@ -1101,6 +1102,10 @@ class MaskAnalysisWidget(Container):
                 self._upsert_layer(data, meta, layer_type)
             except Exception as e:  # noqa: BLE001
                 show_info(f"Failed to add layer {meta.get('name', '<unnamed>')}: {e}")
+        if any(
+            meta["metadata"][_KIND_KEY].endswith("_branches") for _, meta, _ in made
+        ):
+            self._recolor_branch_layers()  # keep all branch layers on one color scale
 
     def _layer_of_kind(self, result: Result, kind: str):
         return next(
@@ -1246,13 +1251,24 @@ class MaskAnalysisWidget(Container):
 
         self._apply_display(result, wanted, build)
 
+    def _branch_layers(self) -> list:
+        return [
+            layer
+            for layer in self._all_layers()
+            if isinstance(layer, Shapes) and "_branches" in layer.name
+        ]
+
     def _recolor_branch_layers(self, *_) -> None:
-        """Recolor every branch layer of this plugin by the chosen property, without re-running."""
+        """Color every branch layer by the chosen property, on one shared scale.
+
+        All branch layers follow the setting and share one color range, so
+        the same color means the same value in every layer (Reviewer 2).
+        """
         prop = self.branch_color_widget.value
-        for layer in self._all_layers():
-            if not isinstance(layer, Shapes) or "_branches" not in layer.name:
-                continue
-            for key, value in branch_edge_color(layer.properties, prop).items():
+        layers = self._branch_layers()
+        limits = shared_color_limits([layer.properties for layer in layers], prop)
+        for layer in layers:
+            for key, value in branch_edge_color(layer.properties, prop, limits).items():
                 setattr(layer, key, value)
 
     # ------------------------------------------------------------------

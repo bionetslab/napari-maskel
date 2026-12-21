@@ -7,6 +7,7 @@ the same events in the calling thread, so most tests need no Qt event loop
 
 import dataclasses
 
+import numpy as np
 import pytest
 from conftest import two_object_mask
 from maskel.config import PipelineConfig, load_pipeline_config, save_pipeline_config
@@ -295,6 +296,24 @@ def test_recolor_branches(widget, viewer):
     widget._on_run(SKELETONIZE)
     widget.branch_color_widget.value = "branch-distance"
     assert viewer.layers["cells_branches"]._edge_color_property == "branch-distance"
+
+
+def test_all_branch_layers_share_one_colour_range(widget, viewer):
+    widget._on_run(SKELETONIZE)
+    widget.prune_spurs_widget.value = True
+    widget._on_run(POSTPROCESS)
+    layers = [viewer.layers["cells_branches"], viewer.layers["cells_branches [1]"]]
+    for prop in ("branch-distance", "tortuosity"):
+        widget.branch_color_widget.value = prop
+        values = np.concatenate(
+            [np.asarray(layer.properties[prop], dtype=float) for layer in layers]
+        )
+        values = values[np.isfinite(values)]
+        for layer in layers:
+            assert layer._edge_color_property == prop
+            assert tuple(layer.edge_contrast_limits) == pytest.approx(
+                (values.min(), values.max())
+            )
 
 
 def test_spacing_becomes_layer_scale_and_input_scale(widget, viewer):
