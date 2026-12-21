@@ -13,7 +13,8 @@ was made from the same input instead. Each section's status line names its
 input, what that was made from, and how the newest output of the stage
 differs from the current settings. The live preview of cleanup settings
 updates one preview layer per input skeleton. Stages run in a worker thread
-with a progress bar.
+while a small wiggling biceps under the run button names the running stage
+(see `_stage_indicator`).
 """
 
 from __future__ import annotations
@@ -48,10 +49,11 @@ from napari.layers import Labels, Layer, Shapes
 from napari.utils.notifications import show_error, show_info
 from qtpy.QtCore import Qt, QTimer
 from qtpy.QtGui import QPixmap
-from qtpy.QtWidgets import QFileDialog, QLabel, QProgressBar, QSizePolicy
+from qtpy.QtWidgets import QFileDialog, QLabel, QSizePolicy
 from superqt import QCollapsible
 
 from napari_maskel import _stages
+from napari_maskel._stage_indicator import IDLE, StageIndicator
 from napari_maskel._stages import (
     FEATURES,
     POSTPROCESS,
@@ -82,7 +84,7 @@ _LOGO_DISPLAY_HEIGHT = 108
 
 _BRAND_COLOR = "#CD53A1"
 # Overrides napari's own (blue-accented) theme qss for just this widget's
-# checkboxes, QCollapsible section headers and progress bar. Set on the
+# checkboxes and QCollapsible section headers. Set on the
 # widget's own native container, so only maskel's controls are recolored.
 _BRAND_STYLESHEET = f"""
 QCheckBox::indicator:checked {{
@@ -90,9 +92,6 @@ QCheckBox::indicator:checked {{
     border: 1px solid {_BRAND_COLOR};
 }}
 QPushButton:checked {{
-    background-color: {_BRAND_COLOR};
-}}
-QProgressBar::chunk {{
     background-color: {_BRAND_COLOR};
 }}
 """
@@ -422,13 +421,11 @@ class MaskAnalysisWidget(Container):
         self.save_btn = PushButton(text="Save recipe")
         config_group = Container(widgets=[self.load_btn, self.save_btn])
 
-        # ---------- run all + progress ----------
-        self.run_all_btn = PushButton(text="Run all stages")
+        # ---------- logo + run all + the running stage ----------
+        self.logo = self._build_logo_label()
+        self.stage_indicator = StageIndicator()
+        self.run_all_btn = PushButton(text="Run all 3 stages")
         self.run_all_btn.tooltip = "Skeletonize, clean up and measure the input mask."
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setTextVisible(True)
-        self.progress_bar.setFormat("")
-        self.progress_bar.setValue(0)
         self.keep_previous_widget = CheckBox(
             text="Keep previous results",
             value=True,
@@ -436,8 +433,6 @@ class MaskAnalysisWidget(Container):
             "different settings can be compared. Off: a run replaces the layers "
             "made before from the same input.",
         )
-        self.progress_label = Label(value="")
-        self._prepare_wrapping_label(self.progress_label)
 
         self._wire_signals()
 
@@ -447,7 +442,10 @@ class MaskAnalysisWidget(Container):
         # that bookkeeping - mixing the two desyncs the count. So every
         # group goes straight into the content widget's real Qt layout.
         content_layout = self._content_native.layout()
-        content_layout.addWidget(self._build_logo_label())
+        content_layout.addWidget(self.logo)
+        content_layout.addWidget(self.run_all_btn.native)
+        content_layout.addWidget(self.stage_indicator)
+        content_layout.addWidget(self.keep_previous_widget.native)
         self._collapsibles = {}
         for key, group, title in (
             ("stage0", stage1_group, f"1 · {STAGE_NAMES[SKELETONIZE]}"),
@@ -459,10 +457,6 @@ class MaskAnalysisWidget(Container):
         ):
             self._collapsibles[key] = self._make_collapsible(group, title)
             content_layout.addWidget(self._collapsibles[key])
-        content_layout.addWidget(self.keep_previous_widget.native)
-        content_layout.addWidget(self.run_all_btn.native)
-        content_layout.addWidget(self.progress_bar)
-        content_layout.addWidget(self.progress_label.native)
         self._content_native.setStyleSheet(_BRAND_STYLESHEET)
 
         self._on_mask_changed()
@@ -935,12 +929,11 @@ class MaskAnalysisWidget(Container):
             self._pending = (source, config, start, stop, preview)
             return
 
-        n = stop - start + 1
-        self.progress_bar.setRange(0, n)
-        self.progress_bar.setValue(0)
+        if not preview:
+            self.stage_indicator.set_phase(start)
         self._run = {
             "start": start,
-            "n": n,
+            "current": start,
             "source": source,
             "preview": preview,
             # with "Keep previous results" off: old result -> its replacement
@@ -976,23 +969,14 @@ class MaskAnalysisWidget(Container):
         kind, stage, result = event
         run = self._run
         if kind == "started":
-            # A stage reports no progress of its own: show it as busy
-            self.progress_bar.setRange(0, 0)
-            what = "preview of " if run["preview"] else ""
-            self.progress_label.value = (
-                f"Stage {stage + 1}/3: {what}{STAGE_NAMES[stage]}..."
-            )
+            run["current"] = stage
+            if not run["preview"]:
+                self.stage_indicator.set_phase(stage)
             return
-        self.progress_bar.setRange(0, run["n"])
-        self.progress_bar.setValue(stage - run["start"] + 1)
         if run["preview"]:
             self._show_preview(result)
-            self.progress_label.value = (
-                f"Preview of cleanup of {self._name_of(result.parent)} updated."
-            )
             return
         self._add_result(result)
-        self.progress_label.value = f"{STAGE_NAMES[stage]} done: {self._name_of(result)}."
         # The next stage's input follows the new result
         if stage < FEATURES:
             self._select(stage + 1, result)
@@ -1001,12 +985,11 @@ class MaskAnalysisWidget(Container):
     def _on_run_error(self, error: Exception) -> None:
         self._run_failed = True
         show_error(f"Run failed: {error}")
-        self.progress_label.value = f"Failed: {error}"
 
     def _on_run_finished(self, *_) -> None:
         self._worker = None
-        self.progress_bar.setRange(0, 1)
-        self.progress_bar.setValue(0 if self._run_failed else 1)
+        if not self._run.get("preview"):
+            self.stage_indicator.set_phase(IDLE)
         self._refresh_status()
         if self._pending is not None:
             pending, self._pending = self._pending, None

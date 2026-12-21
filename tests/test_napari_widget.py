@@ -13,6 +13,7 @@ from napari.components import LayerList
 from napari.layers import Labels
 
 from napari_maskel._napari import MaskAnalysisWidget
+from napari_maskel._stage_indicator import IDLE
 from napari_maskel._stages import FEATURES, POSTPROCESS, SKELETONIZE
 from napari_maskel.napari_layers import OUTPUT_METADATA_KEY
 from conftest import two_object_mask
@@ -335,7 +336,7 @@ def test_failed_run_reports_and_unlocks(widget, monkeypatch):
     widget._on_run(SKELETONIZE)
     assert widget._worker is None
     assert shown and "thinning broke" in shown[0]
-    assert widget.progress_label.value.startswith("Failed")
+    assert widget.stage_indicator.phase == IDLE
     # the widget accepts the next run
     monkeypatch.undo()
     widget._on_run(SKELETONIZE)
@@ -489,3 +490,68 @@ def test_threaded_run_finishes_and_queues_a_second_request(widget, viewer):
         time.sleep(0.01)
     assert widget._worker is None
     assert {"cells_branches", "cells_branches [1]"} <= set(_names(viewer))
+
+
+# -- stage indicator ----------------------------------------------------------------
+
+
+def test_run_all_and_indicator_sit_right_under_the_logo(widget):
+    layout = widget._content_native.layout()
+    order = [layout.itemAt(i).widget() for i in range(4)]
+    assert order == [
+        widget.logo,
+        widget.run_all_btn.native,
+        widget.stage_indicator,
+        widget.keep_previous_widget.native,
+    ]
+    assert widget.run_all_btn.text == "Run all 3 stages"
+
+
+def _phases_during(widget, stage):
+    seen = []
+    original = widget._on_stage_event
+
+    def spy(event):
+        original(event)
+        if event[0] == "started":
+            seen.append(widget.stage_indicator.phase)
+
+    widget._on_stage_event = spy
+    widget._on_run(stage)
+    return seen
+
+
+def test_indicator_follows_each_stage_then_clears(widget):
+    indicator = widget.stage_indicator
+    assert indicator.phase == IDLE and indicator.text == ""
+    assert _phases_during(widget, SKELETONIZE) == [SKELETONIZE, POSTPROCESS, FEATURES]
+    assert indicator.phase == IDLE and indicator.text == ""
+
+
+def test_indicator_starts_at_the_stage_a_run_starts_at(widget):
+    widget._on_run(SKELETONIZE)
+    assert _phases_during(widget, FEATURES) == [FEATURES]
+
+
+def test_live_preview_leaves_the_indicator_alone(widget):
+    widget._on_run(SKELETONIZE)
+    phases = []
+    widget.stage_indicator.set_phase = phases.append
+    widget.prune_spurs_widget.value = True
+    widget._live_timer.stop()
+    widget._run_live_preview()
+    assert phases == []
+
+
+def test_indicator_names_the_running_stage(widget):
+    indicator = widget.stage_indicator
+    for stage, verb in {
+        SKELETONIZE: "1/3 Skeletonizing…",
+        POSTPROCESS: "2/3 Cleaning…",
+        FEATURES: "3/3 Measuring…",
+    }.items():
+        indicator.set_phase(stage)
+        assert indicator.text == verb
+        assert not indicator.icon.pixmap().isNull()
+    indicator.set_phase(IDLE)
+    assert indicator.text == ""
