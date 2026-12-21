@@ -11,9 +11,7 @@ classifiers = [
     "Framework :: napari",
 ]
 dependencies = [
-    # Draft against maskel's staged API (branch add_stages, see [tool.uv.sources]);
-    # set to "maskel>=3.0.0,<4.0.0" once that is released.
-    "maskel>=2.0.2",
+    "maskel>=3.0.0,<4.0.0",
     "pandas",
     "napari",
     "napari-assistant>=0.6.0",
@@ -55,5 +53,3 @@ napari-maskel = "napari_maskel:napari.yaml"
 [tool.pytest.ini_options]
 markers = ["slow: big regression tests (skip with -m 'not slow')"]
 
-[tool.uv.sources]
-maskel = { git = "https://github.com/bionetslab/maskel", branch = "add_stages" }

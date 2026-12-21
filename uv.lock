@@ -1654,8 +1654,8 @@ wheels = [
 
 [[package]]
 name = "maskel"
-version = "2.0.2"
-source = { git = "https://github.com/bionetslab/maskel?branch=add_stages#c9ebb1684b90bb39e1b2ba702fe2b63b9e732c89" }
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
     { name = "h5py" },
@@ -1667,6 +1667,10 @@ dependencies = [
     { name = "scipy" },
     { name = "skan" },
     { name = "tifffile" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/11/83/a90a98fe27f5cea92f5adfb39c6d7bf3413a726752be0c7b20451c04b62e/maskel-3.0.0.tar.gz", hash = "sha256:41ad479d52e0743361a21ce46935ecac5bd1ec58977f870bb10f5a689261f41c", size = 55623, upload-time = "2026-12-21T14:05:41.752Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/14/38bf215b54716a053d926c3f3bf87242005c47ac080f9d0ce838f345c0c8/maskel-3.0.0-py3-none-any.whl", hash = "sha256:66572dec91d4e553783401e1a3c5ef2c1e9b5c8303cb1dce96b7101866ef35c3", size = 47079, upload-time = "2026-12-21T14:05:40.547Z" },
 ]
 
 [[package]]
@@ -1954,7 +1958,7 @@ docs = [
 
 [package.metadata]
 requires-dist = [
-    { name = "maskel", git = "https://github.com/bionetslab/maskel?branch=add_stages" },
+    { name = "maskel", specifier = ">=3.0.0,<4.0.0" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
     { name = "napari" },
