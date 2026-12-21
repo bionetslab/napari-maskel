@@ -599,10 +599,14 @@ class MaskAnalysisWidget(Container):
         return [layer.name for layer in self._input_layers()]
 
     def _skeleton_choices(self, *_) -> list[tuple[str, int]]:
-        return [(l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(SKELETONIZE)]
+        return [
+            (l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(SKELETONIZE)
+        ]
 
     def _cleaned_choices(self, *_) -> list[tuple[str, int]]:
-        return [(l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(POSTPROCESS)]
+        return [
+            (l.name, l.metadata[_RESULT_KEY]) for l in self._result_layers(POSTPROCESS)
+        ]
 
     def _stage_input_widget(self, stage: int) -> ComboBox:
         return (self.mask_widget, self.skeleton_widget, self.cleaned_widget)[stage]
@@ -651,7 +655,9 @@ class MaskAnalysisWidget(Container):
             (
                 r
                 for r in reversed(self._results.values())
-                if r.stage == stage and r.parent is source and not r.meta.get("replaced")
+                if r.stage == stage
+                and r.parent is source
+                and not r.meta.get("replaced")
             ),
             None,
         )
@@ -861,7 +867,9 @@ class MaskAnalysisWidget(Container):
             diff = settings_diff(latest.settings, stage_settings(config, stage))
             name = self._name_of(latest)
             if diff:
-                lines.append(f"Newest: {name}, made with other settings ({'; '.join(diff)}).")
+                lines.append(
+                    f"Newest: {name}, made with other settings ({'; '.join(diff)})."
+                )
             else:
                 lines.append(f"Newest: {name}, made with the current settings.")
         return "\n".join(lines)
@@ -871,7 +879,9 @@ class MaskAnalysisWidget(Container):
         config = self._get_current_pipeline_config()
         for stage in STAGES:
             source = self._stage_source(stage)
-            self.stage_status_labels[stage].value = self._status_text(stage, source, config)
+            self.stage_status_labels[stage].value = self._status_text(
+                stage, source, config
+            )
             self.stage_run_buttons[stage].enabled = source is not None
         self.run_all_btn.enabled = self.stage_run_buttons[SKELETONIZE].enabled
 
@@ -1008,7 +1018,10 @@ class MaskAnalysisWidget(Container):
             # Replace what the same input made before (or what the replaced
             # input made, further down a chain)
             parent = result.parent
-            for candidate_parent in (parent, *[o for o, n in run["replaced"].items() if n is parent]):
+            for candidate_parent in (
+                parent,
+                *[o for o, n in run["replaced"].items() if n is parent],
+            ):
                 old = self._latest_from(candidate_parent, result.stage)
                 if old is not None:
                     break
@@ -1115,7 +1128,8 @@ class MaskAnalysisWidget(Container):
                 missing.append(kind)
         if missing:
             made = [
-                t for t in build(missing)
+                t
+                for t in build(missing)
                 if t[1]["name"].removeprefix(result.mask_name) in missing
             ]
             self._add_layers(result, made)
@@ -1144,10 +1158,9 @@ class MaskAnalysisWidget(Container):
 
     def _remove_preview(self, source: Result) -> None:
         for layer in self._all_layers():
-            if (
-                layer.metadata.get(_ROLE_KEY) == "preview"
-                and layer.metadata.get(_PREVIEW_OF_KEY) == source.meta.get("id")
-            ):
+            if layer.metadata.get(_ROLE_KEY) == "preview" and layer.metadata.get(
+                _PREVIEW_OF_KEY
+            ) == source.meta.get("id"):
                 self.viewer.layers.remove(layer)
 
     def _upsert_layer(self, data, meta: dict, layer_type: str) -> None:
@@ -1161,7 +1174,10 @@ class MaskAnalysisWidget(Container):
         name = meta["name"]
         existing = next((layer for layer in layers if layer.name == name), None)
         if existing is not None and existing.metadata.get(OUTPUT_METADATA_KEY):
-            if layer_type in ("labels", "image") and existing._type_string == layer_type:
+            if (
+                layer_type in ("labels", "image")
+                and existing._type_string == layer_type
+            ):
                 existing.data = data
                 existing.metadata = dict(meta.get("metadata", {}))
                 if "scale" in meta:
@@ -1192,7 +1208,9 @@ class MaskAnalysisWidget(Container):
 
         def build(kinds):
             if result.preprocessed is None:
-                result.preprocessed = _stages.preprocessed_mask(mask.image, result.config)
+                result.preprocessed = _stages.preprocessed_mask(
+                    mask.image, result.config
+                )
             if result.preprocessed is None:
                 return []
             return skeleton_layers(result.mask_name, result.data, result.preprocessed)

@@ -153,7 +153,13 @@ def run_stage(stage: int, source: Mask | Result, config: PipelineConfig) -> Resu
             else None
         )
         return Result(
-            stage, source.name, voxels, settings, config, source, preprocessed=preprocessed
+            stage,
+            source.name,
+            voxels,
+            settings,
+            config,
+            source,
+            preprocessed=preprocessed,
         )
     if not isinstance(source, Result) or source.stage != stage - 1:
         raise ValueError(
@@ -252,7 +258,13 @@ def load_result(path: Path | str) -> Result:
     config.spacing = voxels.spacing
     stage = SKELETONIZE if stage_attr == "skeletonize" else POSTPROCESS
     return Result(
-        stage, name, voxels, stage_settings(config, stage), config, None, source_file=path
+        stage,
+        name,
+        voxels,
+        stage_settings(config, stage),
+        config,
+        None,
+        source_file=path,
     )
 
 

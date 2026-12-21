@@ -72,5 +72,7 @@ class StageIndicator(QWidget):
     def _wiggle(self) -> None:
         t = time.monotonic() - self._start
         angle = _WIGGLE_DEG * math.sin(2 * math.pi * t / _WIGGLE_PERIOD)
-        turned = self._biceps.transformed(QTransform().rotate(angle), Qt.SmoothTransformation)
+        turned = self._biceps.transformed(
+            QTransform().rotate(angle), Qt.SmoothTransformation
+        )
         self.icon.setPixmap(turned)

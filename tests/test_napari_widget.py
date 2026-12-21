@@ -8,6 +8,7 @@ the same events in the calling thread, so most tests need no Qt event loop
 import dataclasses
 
 import pytest
+from conftest import two_object_mask
 from maskel.config import PipelineConfig, load_pipeline_config, save_pipeline_config
 from napari.components import LayerList
 from napari.layers import Labels
@@ -16,7 +17,6 @@ from napari_maskel._napari import MaskAnalysisWidget
 from napari_maskel._stage_indicator import IDLE
 from napari_maskel._stages import FEATURES, POSTPROCESS, SKELETONIZE
 from napari_maskel.napari_layers import OUTPUT_METADATA_KEY
-from conftest import two_object_mask
 
 
 class FakeViewer:
@@ -366,7 +366,11 @@ def test_each_mask_gets_its_own_layers(two_masks, viewer):
     _run_mask(two_masks, "vessels")
     names = set(_names(viewer))
     for name in ("cells", "vessels"):
-        assert {f"{name}_skeleton", f"{name}_skeleton_cleaned", f"{name}_branches"} <= names
+        assert {
+            f"{name}_skeleton",
+            f"{name}_skeleton_cleaned",
+            f"{name}_branches",
+        } <= names
 
 
 def test_inputs_can_be_picked_by_name(two_masks, viewer):
@@ -410,7 +414,11 @@ def test_export_of_a_numbered_result_has_numbered_files(widget, tmp_path):
     widget._on_run(SKELETONIZE)
     widget._output_dir = tmp_path
     written = {p.name for p in widget._on_export()}
-    assert {"cells_1_voxels.h5", "cells_1_voxels_post.h5", "cells_1_summary.csv"} <= written
+    assert {
+        "cells_1_voxels.h5",
+        "cells_1_voxels_post.h5",
+        "cells_1_summary.csv",
+    } <= written
 
 
 def test_load_saved_skeleton_continues_at_cleanup(widget, tmp_path):

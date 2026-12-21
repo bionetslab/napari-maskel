@@ -1,10 +1,11 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
+from conftest import cross_mask, two_object_mask
 from maskel.config import PipelineConfig
 
 from napari_maskel import _stages
-from types import SimpleNamespace
-
 from napari_maskel._stages import Mask
 from napari_maskel.napari_layers import (
     _POINT_CANVAS_SIZE_LIMITS,
@@ -16,12 +17,13 @@ from napari_maskel.napari_layers import (
     parse_spacing_input,
     skeleton_layers,
 )
-from conftest import cross_mask, two_object_mask
 
 
 def _session(mask, config=None):
     """The cleaned skeleton and features of a full run of *mask*."""
-    *_, (_, _, measured) = _stages.run(Mask("test", mask), config or PipelineConfig(), 0)
+    *_, (_, _, measured) = _stages.run(
+        Mask("test", mask), config or PipelineConfig(), 0
+    )
     return SimpleNamespace(cleaned=measured.voxels, features=measured.data)
 
 
@@ -65,7 +67,9 @@ class TestSkeletonLayers:
 
     def test_preprocessed_layer_only_when_given(self):
         session = _session(two_object_mask())
-        assert "test_preprocessed" not in _by_name(skeleton_layers("test", session.cleaned))
+        assert "test_preprocessed" not in _by_name(
+            skeleton_layers("test", session.cleaned)
+        )
         layers = skeleton_layers("test", session.cleaned, np.ones((40, 80), int))
         assert "test_preprocessed" in _by_name(layers)
 

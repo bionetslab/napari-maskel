@@ -27,7 +27,9 @@ def _with(config, block, **changes):
 
 
 def _run_all(mask, config):
-    return [r for kind, _, r in _stages.run(Mask("cells", mask), config, SKELETONIZE) if r]
+    return [
+        r for kind, _, r in _stages.run(Mask("cells", mask), config, SKELETONIZE) if r
+    ]
 
 
 class TestRun:
@@ -109,13 +111,17 @@ class TestSettings:
         assert diff == ["min_spur_length: 10 -> 4", "prune_spurs: off -> on"]
         assert settings_diff(stage_settings(config, 0), stage_settings(config, 0)) == []
 
-
     def test_diff_ignores_float_error_from_stepping(self):
         made_with = {"cleanup_threshold_factor": 3.7}
-        assert settings_diff(made_with, {"cleanup_threshold_factor": 3.700000000000001}) == []
-        assert settings_diff({"cleanup_threshold_factor": 2.5}, {
-            "cleanup_threshold_factor": 3.700000000000001
-        }) == ["cleanup_threshold_factor: 2.5 -> 3.7"]
+        assert (
+            settings_diff(made_with, {"cleanup_threshold_factor": 3.700000000000001})
+            == []
+        )
+        assert settings_diff(
+            {"cleanup_threshold_factor": 2.5},
+            {"cleanup_threshold_factor": 3.700000000000001},
+        ) == ["cleanup_threshold_factor: 2.5 -> 3.7"]
+
 
 class TestPreprocessedMask:
     def test_none_without_preprocessing(self, mask):
@@ -140,7 +146,6 @@ class TestPreprocessedMask:
         assert result.preprocessed is not None
 
 
-
 class TestLoadResult:
     def _write(self, tmp_path, voxels, stem, config):
         voxels.attrs["config"] = config.to_dict()
@@ -149,9 +154,13 @@ class TestLoadResult:
         return path
 
     def test_stage1_file_is_a_skeleton(self, mask, tmp_path):
-        config = _with(PipelineConfig(spacing=(1.0, 1.0)), "postprocessing", prune_spurs=True)
+        config = _with(
+            PipelineConfig(spacing=(1.0, 1.0)), "postprocessing", prune_spurs=True
+        )
         skeleton = run_stage(SKELETONIZE, Mask("cells", mask), config)
-        loaded = load_result(self._write(tmp_path, skeleton.data, "cells_voxels", config))
+        loaded = load_result(
+            self._write(tmp_path, skeleton.data, "cells_voxels", config)
+        )
         assert loaded.stage == SKELETONIZE
         assert loaded.mask_name == "cells"
         assert loaded.parent is None
@@ -161,8 +170,10 @@ class TestLoadResult:
 
     def test_stage2_file_is_a_cleaned_skeleton(self, mask, tmp_path):
         config = PipelineConfig()
-        skeleton, cleaned, _ = _run_all(mask, config)
-        loaded = load_result(self._write(tmp_path, cleaned.data, "cells_voxels_post", config))
+        _, cleaned, _ = _run_all(mask, config)
+        loaded = load_result(
+            self._write(tmp_path, cleaned.data, "cells_voxels_post", config)
+        )
         assert loaded.stage == POSTPROCESS
         assert run_stage(FEATURES, loaded, config).data
 
