@@ -53,6 +53,7 @@ napari-maskel = "napari_maskel:napari.yaml"
 [tool.pytest.ini_options]
 markers = ["slow: big regression tests (skip with -m 'not slow')"]
 
-
+# Under construction: maskel's unreleased branch. Before merging, release it
+# and depend on that version instead.
 [tool.uv.sources]
-maskel = { path = "../maskel", editable = true }
+maskel = { git = "https://github.com/bionetslab/maskel", branch = "wip/review-fixes" }
