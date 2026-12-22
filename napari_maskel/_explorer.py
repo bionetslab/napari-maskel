@@ -100,9 +100,10 @@ class _TableModel(QAbstractTableModel):
 class FeatureExplorerWidget(Container):
     """Explore the branches of a branch layer: value ranges, a table, and loading of tables."""
 
-    def __init__(self, viewer):
+    def __init__(self, napari_viewer):
         super().__init__()
-        self.viewer = viewer
+        self.viewer = napari_viewer
+        self._shown = None  # the layer the table and the range belong to
         self.layer_widget = ComboBox(
             label="Branch layer",
             choices=self._layer_choices,
@@ -112,7 +113,8 @@ class FeatureExplorerWidget(Container):
         )
         self.feature_widget = ComboBox(
             label="Feature",
-            choices=[],
+            # A callable: napari resets every choice list when it docks the widget
+            choices=self._feature_choices,
             tooltip="The branch feature whose range is set below.",
         )
         self.range_widget = FloatRangeSlider(
@@ -176,14 +178,13 @@ class FeatureExplorerWidget(Container):
         self.reset_btn.clicked.connect(self._reset)
         self.load_branches_btn.clicked.connect(self._on_load_branches)
         self.load_nodes_btn.clicked.connect(self._on_load_nodes)
-        events = getattr(getattr(viewer, "layers", None), "events", None)
+        events = getattr(getattr(napari_viewer, "layers", None), "events", None)
         if events is not None:
-            for name in ("inserted", "removed"):
-                getattr(events, name).connect(
-                    lambda *_: self.layer_widget.reset_choices()
-                )
-        self.layer_widget.reset_choices()
-        self._on_layer_changed()
+            for name in ("inserted", "removed", "renamed"):
+                emitter = getattr(events, name, None)
+                if emitter is not None:
+                    emitter.connect(self._sync_layers)
+        self._sync_layers()
 
     # ------------------------------------------------------------------
 
@@ -199,16 +200,31 @@ class FeatureExplorerWidget(Container):
                 return layer
         return None
 
-    def _on_layer_changed(self, *_) -> None:
+    def _feature_choices(self, *_) -> list[str]:
         layer = self.layer
+        return [] if layer is None else feature_columns(layer.features)
+
+    def _sync_layers(self, *_) -> None:
+        """Follow added, removed and renamed layers, staying on the shown one if it is left."""
+        with self.layer_widget.changed.blocked():
+            self.layer_widget.reset_choices()
+            if any(layer is self._shown for layer in self.viewer.layers):
+                self.layer_widget.value = self._shown.name
+        if self.layer is not self._shown:
+            self._on_layer_changed()
+
+    def _on_layer_changed(self, *_) -> None:
+        self._shown = layer = self.layer
         table = pd.DataFrame() if layer is None else layer.features
         self._model.set_table(table.reset_index(drop=True))
-        choices = feature_columns(table)
-        self.feature_widget.choices = choices
-        if choices:
-            self.feature_widget.value = (
-                "branch-distance" if "branch-distance" in choices else choices[0]
-            )
+        previous = self.feature_widget.value
+        with self.feature_widget.changed.blocked():
+            self.feature_widget.reset_choices()
+            choices = self.feature_widget.choices
+            for feature in (previous, "branch-distance"):
+                if feature in choices:
+                    self.feature_widget.value = feature
+                    break
         self._on_feature_changed()
 
     def _on_feature_changed(self, *_) -> None:
@@ -262,6 +278,12 @@ class FeatureExplorerWidget(Container):
         if camera is not None:
             centre = np.asarray(layer.data[row], float).mean(axis=0) * layer.scale
             camera.center = tuple(centre[-len(camera.center) :])
+            # In a sliced view, also go to the slice the branch is in
+            dims = self.viewer.dims
+            offset = dims.ndim - len(centre)
+            for axis in dims.not_displayed:
+                if axis >= offset:
+                    dims.set_point(axis, centre[axis - offset])
 
     # ------------------------------------------------------------------
 

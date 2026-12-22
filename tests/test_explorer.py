@@ -1,5 +1,7 @@
 """The second widget: value ranges, the branch table and loading written tables."""
 
+import importlib
+
 import numpy as np
 import pytest
 from conftest import two_object_mask
@@ -151,3 +153,92 @@ def test_old_csv_without_end_points_is_refused(tmp_path):
     (tmp_path / "old_branches.csv").write_text("object_id,branch-distance\n1,3.0\n")
     with pytest.raises(ValueError, match="end points"):
         branch_layer_from_csv(tmp_path / "old_branches.csv")
+
+
+def test_napari_hands_the_viewer_to_every_widget():
+    """napari passes the viewer only to a parameter it recognizes, e.g. napari_viewer."""
+    from napari._qt._qplugins._qnpe2 import _get_widget_viewer_param
+    from npe2 import PluginManifest
+
+    widgets = PluginManifest.from_distribution("napari-maskel").contributions.widgets
+    commands = {
+        c.id: c.python_name
+        for c in PluginManifest.from_distribution(
+            "napari-maskel"
+        ).contributions.commands
+    }
+    assert len(widgets) == 2
+    for widget in widgets:
+        module, _, name = commands[widget.command].partition(":")
+        cls = getattr(importlib.import_module(module), name)
+        assert _get_widget_viewer_param(cls, widget.display_name) == "napari_viewer"
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_table_row_centres_the_real_camera(ndim):
+    from napari.components import ViewerModel
+
+    viewer = ViewerModel()
+    mask = two_object_mask()
+    if ndim == 3:
+        mask = np.stack([np.zeros_like(mask), mask, np.zeros_like(mask)])
+    config = PipelineConfig(spacing=(2.0, 0.5) if ndim == 2 else (3.0, 2.0, 0.5))
+    *_, (_, _, measured) = _stages.run(
+        Mask("cells", mask), config, SKELETONIZE, FEATURES
+    )
+    for data in feature_layers("cells", measured.voxels, measured.data):
+        viewer.add_layer(Layer.create(*data))
+    viewer.dims.ndisplay = ndim
+    explorer = FeatureExplorerWidget(viewer)
+    explorer.table.selectRow(1)
+    layer = explorer.layer
+    assert layer.selected_data == {1}
+    centre = layer.data[1].mean(axis=0) * layer.scale
+    np.testing.assert_allclose(viewer.camera.center[-ndim:], centre)
+    if ndim == 3:  # shown as slices, the view goes to the branch's slice
+        viewer.dims.ndisplay = 2
+        viewer.dims.set_point(0, 0)
+        explorer.table.selectRow(2)
+        assert viewer.dims.point[0] == pytest.approx(3.0)  # slice 1, spacing 3
+    explorer.close()
+
+
+def test_features_can_be_picked_once_docked(explorer):
+    """napari docks the widget, which makes magicgui reset every choice list."""
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QApplication, QDockWidget, QMainWindow
+
+    window, dock = QMainWindow(), QDockWidget()
+    dock.setWidget(explorer.native)
+    window.addDockWidget(Qt.RightDockWidgetArea, dock)
+    window.show()
+    QApplication.processEvents()
+    assert explorer.feature_widget.value == "branch-distance"
+    assert "tortuosity" in explorer.feature_widget.choices
+    explorer.feature_widget.value = "tortuosity"
+    assert "with tortuosity in" in explorer.count_label.value
+    explorer.reset_choices()
+    assert explorer.feature_widget.value == "tortuosity"
+    explorer.native.setParent(None)  # the fixture closes it, not the window
+    window.close()
+
+
+def test_follows_renamed_and_removed_layers(explorer, viewer):
+    layer = explorer.layer
+    layer.name = "renamed"
+    assert explorer.layer is layer
+    viewer.layers.clear()
+    assert explorer.layer is None
+    assert explorer.feature_widget.choices == ()
+    assert explorer._model.rowCount() == 0 and explorer.count_label.value == ""
+
+
+def test_opened_before_there_are_branches(viewer):
+    layers = list(viewer.layers)
+    viewer.layers.clear()
+    explorer = FeatureExplorerWidget(viewer)
+    assert explorer.feature_widget.choices == ()
+    for layer in layers:
+        viewer.add_layer(layer)
+    assert explorer.feature_widget.value == "branch-distance"
+    explorer.close()
